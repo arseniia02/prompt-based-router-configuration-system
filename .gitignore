@@ -1,0 +1,64 @@
+# Environment and secrets
+.env
+*.env
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+
+# Python tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# FastAPI / backend logs
+*.log
+backend/*.log
+
+# Node / frontend dependencies
+node_modules/
+frontend/node_modules/
+
+# Frontend build output
+dist/
+frontend/dist/
+
+# Vite logs
+vite-dev.log
+vite-dev-error.log
+frontend/vite-dev.log
+frontend/vite-dev-error.log
+
+# Package manager cache noise
+.npm/
+.pnpm-store/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Temporary / backup files
+*.tmp
+*.temp
+*.bak
+*.backup
+~$*
