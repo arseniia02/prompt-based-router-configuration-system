@@ -21,9 +21,36 @@ def vlan_id_available(state: dict, parameters: dict) -> dict:
 
 
 def vlan_present(state: dict, parameters: dict) -> dict:
-    vlan_id = str(parameters.get("vlan_id"))
+    vlan_id = str(parameters.get("vlan_id") or "")
+    parent_interface = parameters.get("parent_interface") or parameters.get("interface")
     vlans = state.get("vlans_data", {}).get("vlans", [])
-    exists = any(str(vlan.get("vlan_id")) == vlan_id for vlan in vlans if isinstance(vlan, dict))
+    interfaces = state.get("interfaces_data", {}).get("interfaces", [])
+
+    structured_vlan = any(
+        str(vlan.get("vlan_id")) == vlan_id
+        and (not parent_interface or str(vlan.get("parent_interface") or vlan.get("interface") or "") in {"", str(parent_interface)})
+        for vlan in vlans
+        if isinstance(vlan, dict)
+    )
+
+    expected_interface_names = {
+        f"{parent_interface}.{vlan_id}" if parent_interface and vlan_id else None,
+        f"{parent_interface}v{vlan_id}" if parent_interface and vlan_id else None,
+    }
+    expected_interface_names.discard(None)
+    structured_interface = any(
+        str(interface.get("name") or interface.get("interface") or "") in expected_interface_names
+        for interface in interfaces
+        if isinstance(interface, dict)
+    )
+
+    raw = _raw_text(state)
+    raw_match = bool(vlan_id and f"vif {vlan_id}" in raw)
+    if parent_interface and vlan_id:
+        raw_match = raw_match or f"{parent_interface}.{vlan_id}".lower() in raw
+        raw_match = raw_match and str(parent_interface).lower() in raw
+
+    exists = structured_vlan or structured_interface or raw_match
     return {"passed": exists, "message": "Expected VLAN is present." if exists else "Expected VLAN is missing."}
 
 
@@ -92,7 +119,7 @@ def vlan_subinterface_present(state: dict, parameters: dict) -> dict:
 
 
 def vlan_exists_before_delete(state: dict, parameters: dict) -> dict:
-    result = vlan_present(state, parameters)
+    result = vlan_subinterface_present(state, parameters)
     return {
         "passed": result.get("passed"),
         "message": "VLAN subinterface exists and can be deleted." if result.get("passed") else "VLAN subinterface is missing; delete cannot proceed.",
@@ -100,7 +127,7 @@ def vlan_exists_before_delete(state: dict, parameters: dict) -> dict:
 
 
 def vlan_subinterface_absent(state: dict, parameters: dict) -> dict:
-    result = vlan_present(state, parameters)
+    result = vlan_subinterface_present(state, parameters)
     return {
         "passed": not result.get("passed"),
         "message": "VLAN subinterface is absent." if not result.get("passed") else "VLAN subinterface still exists.",

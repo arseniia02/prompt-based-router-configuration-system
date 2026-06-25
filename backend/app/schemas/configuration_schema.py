@@ -5,6 +5,7 @@ class GenerateConfigurationRequest(BaseModel):
     router_id: str
     request_text: str
     refinement_messages: list[str] = Field(default_factory=list)
+    conversation_context: list[dict] = Field(default_factory=list)
     configuration_domain: str | None = None
     ai_provider: str | None = None
     ai_model: str | None = None

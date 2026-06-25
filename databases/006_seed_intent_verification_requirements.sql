@@ -98,6 +98,7 @@ SELECT
     policy.precheck_command_codes,
     jsonb_build_object('source', 'rendered_parameters', 'fields', policy.required_intent_fields),
     CASE
+        WHEN policy.intent_type = 'delete_configure_wan_static_configuration' THEN 'wan_static_absent'
         WHEN policy.intent_type LIKE '%static_route%' OR policy.intent_type LIKE '%default_route%' THEN 'static_route_absent'
         WHEN policy.intent_type LIKE '%vlan%' THEN 'vlan_subinterface_absent'
         WHEN policy.intent_type LIKE '%nat%' THEN 'nat_rule_absent'

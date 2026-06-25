@@ -137,6 +137,7 @@ SELECT
         WHEN source.intent_type LIKE '%dns%' THEN '["configure","delete system name-server ''{dns_server}''","commit","save","exit"]'::jsonb
         WHEN source.required_parameters ? 'lan_interface' THEN '["configure","delete interfaces ethernet {lan_interface} address ''{lan_ip_cidr}''","commit","save","exit"]'::jsonb
         WHEN source.required_parameters ? 'management_interface' THEN '["configure","delete interfaces ethernet {management_interface} address ''{management_ip_cidr}''","commit","save","exit"]'::jsonb
+        WHEN source.intent_type = 'configure_wan_static' THEN '["configure","delete interfaces ethernet {wan_interface} address ''{wan_ip_cidr}''","delete protocols static route 0.0.0.0/0","commit","save","exit"]'::jsonb
         WHEN source.required_parameters ? 'wan_interface' AND source.required_parameters ? 'wan_ip_cidr' THEN '["configure","delete interfaces ethernet {wan_interface} address ''{wan_ip_cidr}''","commit","save","exit"]'::jsonb
         WHEN source.required_parameters ? 'wan_interface' THEN '["configure","delete interfaces ethernet {wan_interface} address dhcp","commit","save","exit"]'::jsonb
         WHEN source.required_parameters ? 'interface' AND source.required_parameters ? 'segment_gateway_ip_cidr' THEN '["configure","delete interfaces ethernet {interface} address ''{segment_gateway_ip_cidr}''","commit","save","exit"]'::jsonb

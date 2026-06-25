@@ -89,7 +89,22 @@ export function ChatWorkspacePage({ user }) {
     const nextMessages = canRefine ? [...activeItem.messages, textToSend] : [textToSend];
 
     if (canRefine) {
-      updateChatItem(targetId, { messages: nextMessages, status: "generating", deploymentResult: null });
+      const historyEntry = activeItem.generationResult
+        ? {
+            afterMessageIndex: Math.max(activeItem.messages.length - 1, 0),
+            generationResult: activeItem.generationResult,
+            deploymentResult: activeItem.deploymentResult,
+            authorizationMessage: activeItem.authorizationMessage
+          }
+        : null;
+      updateChatItem(targetId, {
+        messages: nextMessages,
+        history: historyEntry ? [...(activeItem.history || []), historyEntry] : activeItem.history || [],
+        generationResult: null,
+        deploymentResult: null,
+        authorizationMessage: "",
+        status: "generating"
+      });
     } else {
       setChatItems((items) => [
         ...items,
@@ -98,6 +113,7 @@ export function ChatWorkspacePage({ user }) {
           messages: nextMessages,
           generationResult: null,
           deploymentResult: null,
+          history: [],
           status: "generating"
         }
       ]);
@@ -111,6 +127,7 @@ export function ChatWorkspacePage({ user }) {
       configuration_domain: selectedDomain || undefined,
       request_text: nextMessages[0],
       refinement_messages: nextMessages.slice(1),
+      conversation_context: buildConversationContext(chatItems),
       ai_provider: aiProvider,
       ai_model: aiModel || undefined
     });
@@ -302,12 +319,31 @@ export function ChatWorkspacePage({ user }) {
 }
 
 function ChatTurn({ item, onSelect, isActive }) {
+  const historyByMessageIndex = (item.history || []).reduce((grouped, entry) => {
+    const index = Number.isInteger(entry.afterMessageIndex) ? entry.afterMessageIndex : 0;
+    grouped[index] = [...(grouped[index] || []), entry];
+    return grouped;
+  }, {});
+
   return (
     <section className={`chat-turn ${isActive ? "chat-turn-active" : ""}`} onClick={onSelect}>
       {item.messages.map((message, index) => (
-        <MessageBubble align="right" label={index === 0 ? "Network Engineer" : "Network Engineer Refinement"} key={`${index}-${message}`}>
-          {message}
-        </MessageBubble>
+        <div key={`${index}-${message}`}>
+          <MessageBubble align="right" label={index === 0 ? "Network Engineer" : "Network Engineer Refinement"}>
+            {message}
+          </MessageBubble>
+          {(historyByMessageIndex[index] || []).map((entry, historyIndex) => (
+            <div key={`history-${index}-${historyIndex}`}>
+              {entry.generationResult && (
+                <GenerationOutput
+                  result={entry.generationResult}
+                  authorizationMessage={entry.authorizationMessage}
+                />
+              )}
+              {entry.deploymentResult && <DeploymentOutput result={entry.deploymentResult} />}
+            </div>
+          ))}
+        </div>
       ))}
 
       {item.status === "generating" && (
@@ -344,6 +380,43 @@ function ChatTurn({ item, onSelect, isActive }) {
   );
 }
 
+function buildConversationContext(items) {
+  return (items || []).slice(-6).flatMap((item) => {
+    const historyByMessageIndex = (item.history || []).reduce((grouped, entry) => {
+      const index = Number.isInteger(entry.afterMessageIndex) ? entry.afterMessageIndex : 0;
+      grouped[index] = [...(grouped[index] || []), entry];
+      return grouped;
+    }, {});
+    const entries = [];
+    (item.messages || []).forEach((message, index) => {
+      entries.push({
+        role: "user",
+        text: message,
+        message_type: index === 0 ? "request" : "refinement"
+      });
+      (historyByMessageIndex[index] || []).forEach((entry) => {
+        if (entry.generationResult) {
+          entries.push(assistantContextEntry(entry.generationResult));
+        }
+      });
+    });
+    if (item.generationResult) {
+      entries.push(assistantContextEntry(item.generationResult));
+    }
+    return entries;
+  });
+}
+
+function assistantContextEntry(result) {
+  return {
+    role: "assistant",
+    text: result.explanation || result.configuration_explanation || result.selected_policy || "",
+    operation_type: result.operation_type || "configuration_generation",
+    intent_type: result.intent_type || "",
+    selected_policy: result.selected_policy || ""
+  };
+}
+
 function GenerationOutput({ result, authorizationMessage }) {
   const isCurrentState = result.operation_type === "current_state";
   const isCurrentStatePending = result.operation_type === "current_state_pending_authorization";
@@ -359,7 +432,7 @@ function GenerationOutput({ result, authorizationMessage }) {
           <p>Current router state collected. Review the returned operational state below.</p>
         ) : (
           <>
-            <p>Configuration generated for <strong>{displayValue(result.selected_policy)}</strong>. Review the rendered commands before deployment.</p>
+            <p>Configuration generated for <strong>{displayPolicyName(result)}</strong>. Review the rendered commands before deployment.</p>
             <CommandBlock commands={result.generated_commands || []} />
           </>
         )}
@@ -407,6 +480,17 @@ function GenerationOutput({ result, authorizationMessage }) {
   );
 }
 
+function displayPolicyName(result) {
+  const intentType = String(result?.intent_type || "").toLowerCase();
+  const policyName = displayValue(result?.selected_policy, "selected policy");
+  const readableDeleteNames = {
+    delete_create_vlan_subinterface_configuration: "Delete VLAN subinterface",
+    delete_add_static_route_configuration: "Delete static route",
+    delete_add_default_route_configuration: "Delete default route",
+    delete_add_source_nat_masquerade_configuration: "Delete source NAT rule"
+  };
+  return readableDeleteNames[intentType] || policyName;
+}
 function isValidationFailed(result) {
   if (!result) {
     return false;

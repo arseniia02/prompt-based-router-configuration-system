@@ -30,9 +30,23 @@ def process_configuration_request(db: Session, request_data) -> dict:
     router = db.get(RouterConnection, UUID(request_data.router_id))
     if not router:
         raise ValueError("Router not found.")
-    extraction_text = _build_request_context(request_data.request_text, getattr(request_data, "refinement_messages", []) or [])
+    refinement_messages = getattr(request_data, "refinement_messages", []) or []
+    conversation_context = getattr(request_data, "conversation_context", []) or []
+    extraction_text = _build_request_context(request_data.request_text, refinement_messages)
     if _is_app_help_request(extraction_text):
-        return prepare_app_help_response(request_data.ai_provider, request_data.ai_model)
+        return prepare_app_help_response(
+            request_data.ai_provider,
+            request_data.ai_model,
+            user_question=request_data.request_text,
+            conversation_context=conversation_context,
+        )
+    if _is_general_assistant_question(request_data.request_text, conversation_context):
+        return prepare_app_help_response(
+            request_data.ai_provider,
+            request_data.ai_model,
+            user_question=request_data.request_text,
+            conversation_context=conversation_context,
+        )
     if _is_current_state_request(extraction_text):
         return prepare_current_router_state_request(router, request_data.ai_provider, request_data.ai_model)
     policy_catalog = _active_policy_catalog(db)
@@ -206,7 +220,12 @@ def prepare_current_router_state_request(router, ai_provider: str | None = None,
     }
 
 
-def prepare_app_help_response(ai_provider: str | None = None, ai_model: str | None = None) -> dict:
+def prepare_app_help_response(
+    ai_provider: str | None = None,
+    ai_model: str | None = None,
+    user_question: str | None = None,
+    conversation_context: list[dict] | None = None,
+) -> dict:
     fallback = (
         "I can help you inspect current router state, generate VyOS configuration from a natural-language request, "
         "validate parameters and router state before deployment, summarize risk, request authorization, deploy approved commands, "
@@ -231,6 +250,8 @@ def prepare_app_help_response(ai_provider: str | None = None, ai_model: str | No
                 "Create VLAN 20 on eth1 with IP address 192.168.20.1/24 and description Student_VLAN_20.",
                 "Configure source NAT for 192.168.10.0/24 through eth2.",
             ],
+            "user_question": user_question or "What can this application do?",
+            "conversation_context": _compact_conversation_context(conversation_context or []),
         },
         ai_provider,
         ai_model,
@@ -364,6 +385,68 @@ def _is_app_help_request(request_text: str) -> bool:
     if any(phrase in text for phrase in help_phrases):
         return True
     return bool(tokens & {"help", "examples", "capabilities"}) and not bool(tokens & {"configure", "set", "add", "delete", "remove", "change", "create"})
+
+
+def _is_general_assistant_question(request_text: str, conversation_context: list[dict]) -> bool:
+    text = (request_text or "").strip().lower()
+    normalized = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    tokens = set(normalized.split())
+    if not normalized:
+        return False
+
+    # Keep real router work in the configuration pipeline even when phrased as a question.
+    action_words = {"configure", "set", "add", "delete", "remove", "change", "create", "enable", "disable", "commit", "save"}
+    router_object_words = {
+        "vlan", "interface", "route", "nat", "dns", "dhcp", "firewall", "acl", "ssh",
+        "subnet", "gateway", "rule", "policy",
+    }
+    if tokens & action_words and tokens & router_object_words:
+        return False
+
+    follow_up_phrases = {
+        "what else",
+        "anything else",
+        "what more",
+        "show more",
+        "more examples",
+        "what next",
+        "next",
+        "and what else",
+        "what about more",
+    }
+    if normalized in follow_up_phrases or normalized.startswith("what else"):
+        return _last_assistant_was_help(conversation_context)
+
+    question_starters = {"what", "how", "why", "when", "where", "which", "can", "could", "should"}
+    system_words = {"app", "application", "system", "tool", "assistant", "use", "do", "help", "example", "examples", "capability", "capabilities"}
+    return bool(tokens & question_starters) and bool(tokens & system_words)
+
+
+def _last_assistant_was_help(conversation_context: list[dict]) -> bool:
+    for item in reversed(conversation_context or []):
+        if item.get("role") != "assistant":
+            continue
+        operation_type = str(item.get("operation_type") or "").lower()
+        intent_type = str(item.get("intent_type") or "").lower()
+        text = str(item.get("text") or "").lower()
+        return operation_type == "app_help" or intent_type == "app_help" or "what the application can do" in text or "example prompts" in text
+    return False
+
+
+def _compact_conversation_context(conversation_context: list[dict]) -> list[dict]:
+    compacted = []
+    for item in (conversation_context or [])[-6:]:
+        text = str(item.get("text") or "")[:500]
+        compacted.append(
+            {
+                "role": item.get("role"),
+                "operation_type": item.get("operation_type"),
+                "intent_type": item.get("intent_type"),
+                "selected_policy": item.get("selected_policy"),
+                "text": text,
+            }
+        )
+    return compacted
 
 
 def _build_request_context(request_text: str, refinement_messages: list[str]) -> str:

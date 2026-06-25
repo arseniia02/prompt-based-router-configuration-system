@@ -138,11 +138,14 @@ def enhance_post_deployment_explanation_with_ai(context: dict, provider: str | N
 def enhance_app_help_response_with_ai(context: dict, provider: str | None = None, model: str | None = None) -> str:
     prompt = (
         "You are the assistant inside a prompt-based VyOS router automation application.\n"
-        "The user is asking what the application can do or how to use it. Do not generate router commands.\n"
-        "Write a short helpful answer with 4-6 concise sentences. Explain that the app can: show current router state after authorization, "
-        "generate configuration from natural language, validate parameters and router state, summarize risk, require approval before deployment, "
-        "deploy approved commands, verify post-deployment state, and keep high-level audit logs.\n"
-        "Include 2-3 example prompts, including one example to show router state. Keep it practical and clear.\n"
+        "The user is asking an informational question about the application or a short follow-up question. Do not generate router commands.\n"
+        "Use conversation_context to understand short follow-ups such as 'what else', 'more examples', or 'what next'.\n"
+        "If the user asks what else the app can do, add new useful capabilities or examples instead of repeating the previous answer word-for-word.\n"
+        "Write a short helpful answer with 3-6 concise sentences. Explain relevant capabilities such as: show current router state after authorization, "
+        "generate configuration from natural language, validate extracted parameters and router state, summarize risk, require approval before deployment, "
+        "deploy approved commands, verify post-deployment state, refine prompts, and keep high-level audit logs.\n"
+        "Include practical example prompts when helpful, including one example to show router state. Keep it clear and user-facing.\n"
+        "If the user is asking for an actual router configuration change, say that they should send the exact change request; do not invent extracted fields here.\n"
         "Backend context:\n"
         + json.dumps(context, sort_keys=True)
     )
