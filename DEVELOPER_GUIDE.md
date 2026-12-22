@@ -2,15 +2,14 @@
 
 # DEVELOPER GUIDE FOR LOCAL INSTALLATION AND START-UP
 
-Before installing and starting the system locally, the developer should download the project source code from the GitHub repository.
-
-clone the repository using Git:
+Install Git first if needed. Open PowerShell in the directory where you want to keep the project and run the following commands.
 
 ~~~powershell
-git clone https://github.com/arseniia02/router-automation-system.git
+git clone https://github.com/arseniia02/prompt-based-router-configuration-system.git
+Set-Location .\prompt-based-router-configuration-system
 ~~~
 
-After cloning or extracting the folder, the developer should open the project folder in Visual Studio Code and continue with the installation of the required tools and dependencies.
+Open this folder in Visual Studio Code. If you downloaded a ZIP archive, extract it and open the folder containing `backend`, `frontend` and `databases`. This is the project root used in the startup instructions.
 
 ## 9.1. Install Required Tools
 
@@ -18,11 +17,11 @@ Install the required tools before running the project locally. These tools provi
 
 1.   PostgreSQL and pgAdmin.
 
-2.   Python 3.12 or another compatible Python 3 version.
+2.   Python 3.12 with the Windows Python launcher for the commands below.
 
-3.   Node.js for the frontend.
+3.   Node.js with npm for the frontend.
 
-4.   Git, if cloning from repository.
+4.   Git, if cloning the repository.
 
 5.   VirtualBox for the VyOS router VM.
 
@@ -35,23 +34,13 @@ https://vyos.io/
 https://vyos.net/get/nightly-builds/
 ~~~
 
-6.   Create a Linux 64-bit virtual machine in VirtualBox.
+6.   Create a 64-bit Linux virtual machine in VirtualBox. Attach a virtual disk and a host-only network adapter.
 
-7.   Attach the VyOS ISO and boot the VM.
+7.   Attach the VyOS ISO and boot the VM. For a persistent installation, run `install image` in the VyOS console, follow the installer, detach the ISO and restart from the virtual disk.
 
-8.   Add a Host-only adapter so Windows can reach the router, for example at 192.168.56.10.
+8.   Use `show interfaces` in the VyOS console to identify the host-only interface by its VirtualBox MAC address. The example uses `eth0`. Substitute the actual interface, such as `eth1` if the first adapter is used for NAT. Use an unused address on the Windows host-only subnet.
 
-9.   Enable SSH on VyOS and set a password for the vyos user.
-
-10.   Check SSH from Windows PowerShell.
-
-~~~powershell
-ssh vyos@192.168.56.10
-~~~
-
-The SSH test confirms that Windows can reach the virtual router before the application tries to connect through Paramiko. If this command fails, the backend deployment and router-state collection will also fail.
-
-Example VyOS management configuration:
+9.   Configure the management address and SSH in the VyOS console. Replace `<password>` with a private lab password or omit the password command if the account is already configured.
 
 ~~~text
 configure
@@ -63,7 +52,13 @@ save
 exit
 ~~~
 
-This configuration assigns a management IP address to the VyOS interface, enables SSH on port 22, and creates a password that can be used only for the local prototype connection test. The password should not be stored directly in PostgreSQL.
+10.   From Windows PowerShell, test SSH using the configured management address.
+
+~~~powershell
+ssh vyos@192.168.56.10
+~~~
+
+After confirming that you can log in, run `exit` to return to PowerShell. The password belongs to the VyOS account and can be used for subsequent SSH sessions. Keep it out of PostgreSQL and version control.
 
 ## 9.3. Create the PostgreSQL Database
 
@@ -75,7 +70,7 @@ Create the local PostgreSQL database before starting the backend. The backend us
 
 13.   Open Query Tool for this database.
 
-14.   Run the SQL files from databases/ in this exact order:
+14.   For a new, empty database, run the SQL files from `databases/` in this order. Check that each script completes successfully before continuing.
 
 ~~~text
 001_create_policy_template_tables.sql
@@ -98,7 +93,15 @@ Before starting the services, check the local configuration files and environmen
 
 - Keep real passwords, router secrets, and private keys outside committed source code.
 
-- Use environment variables or a local .env file for development-only secrets.
+- Create `backend/.env` for local development. For an OpenAI setup, replace the example values below with your PostgreSQL credentials and API key. URL-encode special characters in the database password.
+
+~~~dotenv
+DATABASE_URL=postgresql+psycopg2://postgres:<database_password>@localhost:5432/router_automation_db
+AI_PROVIDER=openai
+OPENAI_API_KEY=<api_key>
+~~~
+
+- For this setup, keep `gpt-5.4-mini` selected in Chat Workspace. The backend supports a local provider, but selecting `gemma` in the current frontend changes only the model name. The frontend still sends the OpenAI provider.
 
 - Make sure the frontend proxy port matches the backend port used in the start command.
 
@@ -108,10 +111,10 @@ Before starting the services, check the local configuration files and environmen
 
 ## 9.5. Start Backend
 
-Start the backend first because the frontend depends on the API endpoints provided by FastAPI. The virtual environment keeps Python packages isolated from the rest of the operating system.
+Open PowerShell in the project root. For the first startup, create the Python virtual environment and install the backend dependencies.
 
 ~~~powershell
-cd D:\router-automation-system\backend
+Set-Location .\backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -119,10 +122,9 @@ py -3.12 -m venv .venv
 
 These commands move into the backend folder, create a Python virtual environment, upgrade pip, and install the required backend libraries such as FastAPI, SQLAlchemy, Pydantic, Uvicorn, and Paramiko.
 
-Start the backend on port 8000, matching the proxy in frontend/vite.config.js:
+In the same PowerShell window, start the backend on port 8000. For subsequent starts, run this command from the `backend` directory.
 
 ~~~powershell
-cd D:\router-automation-system\backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ~~~
 
@@ -130,17 +132,15 @@ The --reload option restarts the backend automatically after code changes. With 
 
 ## 9.6. Start Frontend
 
-Open a second PowerShell window and start the frontend while the backend continues running. The frontend provides the browser interface for login, chat-based request submission, router selection, approval, and result review.
+Open a second PowerShell window in the project root while the backend continues running. The frontend provides the browser interface for login, chat-based request submission, router selection, approval, and result review.
 
 ~~~powershell
-cd D:\router-automation-system\frontend
+Set-Location .\frontend
 npm install
 npm run dev
 ~~~
 
-The npm install command downloads the frontend dependencies, and npm run dev starts the Vite development server. After it starts, open the local browser address shown below:
-
-Open:
+The `npm install` command downloads the frontend dependencies, and `npm run dev` starts the Vite development server. Open the address printed by Vite. The default is shown below.
 
 ~~~text
 http://127.0.0.1:5173
