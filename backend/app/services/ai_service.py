@@ -17,9 +17,8 @@ def extract_intent_with_ai(
     selected_domain: str | None = None,
     policy_catalog: list[dict] | None = None,
     conversation_context: list[dict] | None = None,
-    domain_hints: dict | None = None,
 ) -> dict:
-    message = json.dumps({"other_domains_for_diagnosis_only": domain_hints or {}, "recent_messages": conversation_context or [], "latest_message": request_text})
+    message = json.dumps({"recent_messages": conversation_context or [], "latest_message": request_text})
     prompt = _build_intent_extraction_prompt(message, selected_domain, policy_catalog or [])
     return _call_ai_json(prompt, provider=provider, model=model)
 
@@ -42,7 +41,7 @@ def _build_intent_extraction_prompt(request_text: str, selected_domain: str | No
 
     selected_domain_instruction = (
         f"The frontend preselected configuration_domain='{selected_domain}'. "
-        "Only this domain is eligible for generation or examples. Other domains are diagnostic only."
+        "Only this domain is eligible for configuration_request generation. For example_request use all active domains."
         if selected_domain
         else "No domain was preselected. Decide the configuration_domain from the request, using only the domain groups in the catalog."
     )
@@ -73,7 +72,8 @@ available actions is application_help. Worked technical demonstrations belong to
 For a continuation, use sample_request_quote only when the previous assistant turn supplied sample prompts.
 For generic sample requests provide exactly one non-disruptive example unless a count is requested.
 Never suggest default drop, deny rules or changes to management access as generic examples.
-For example_request only, provide a short explanatory introduction in answer and use active policies.
+For example_request match the requested topic across all active domains regardless of the frontend selection.
+Keep answer to a short introduction. The application adds the domain label to each example.
 For example_request populate the examples array, e.g. [{"intent_type":"<exact catalog intent_type>","text":"<sample prompt>"}]. Each text must be a natural language request with all required
 values. Use only listed policies, vary examples from recent messages and respect the requested count.
 configuration_request: only an actual request to prepare a specific change, including polite requests and explicit
@@ -82,8 +82,8 @@ Classify the purpose BEFORE checking the selected domain. Direct instructions to
 set, update, change, enable, disable, remove or delete network objects are configuration_request even
 when no policy fits. "Can you create VLAN 120?" is a request; "How do I create a VLAN?" asks for guidance.
 A question mark alone does not decide. Never label a network change out_of_scope because of its category.
-If the operation matches only other_domains_for_diagnosis_only, return configuration_request with its
-exact diagnostic configuration_domain and intent_type, parameters={}, examples=[] and answer=null.
+If an actual change matches only another domain, return configuration_request with its
+exact configuration_domain and intent_type, parameters={}, examples=[] and answer=null.
 If unsupported everywhere, return configuration_request with null intent_type. Diagnose domain mismatch
 before asking for missing values. Always use {} for unused parameters and [] for unused examples.
 current_state: only a request to inspect the actual router now. It requires authorization.
@@ -98,7 +98,7 @@ For repeated items with multiple fields, group each item's related values in one
 Keep shared parameters at the top level. If pairings are unclear, ask for clarification.
 """
         "The following catalog restrictions apply only to configuration_request and example_request. For a supported operation, copy configuration_domain and intent_type exactly from the allowed active policy catalog below.\n"
-        "If neither the catalog nor the diagnostic list covers the requested operation, return null for intent_type and an empty parameters object. "
+        "If the catalog does not cover the requested operation, return null for intent_type and an empty parameters object. "
         "Do not select a policy that would make additional changes the user did not request.\n"
         "The catalog can contain up to 100 active intent types: the original configuration intents plus object-level delete/remove counterparts. "
         "When the user says delete, remove, clear, or undo a configuration object, prefer the matching delete_<original_intent>_configuration intent if it exists. "

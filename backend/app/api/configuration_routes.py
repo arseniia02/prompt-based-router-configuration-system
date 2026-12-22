@@ -7,25 +7,11 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models.network_policy import NetworkPolicy
 from ..schemas.configuration_schema import DeploymentAuthorizationRequest, GenerateConfigurationRequest
-from ..services.configuration_service import process_configuration_request
+from ..services.configuration_service import configuration_domain_label, process_configuration_request
 from ..services.request_service import authorize, persist_generation
 from .dependencies import current_session, require_engineer
 
 router = APIRouter(prefix="/configuration", tags=["configuration"])
-
-
-def _domain_label(value: str) -> str:
-    labels = {
-        "access_control": "Access Control List (ACL)",
-        "connectivity": "Connectivity",
-        "interface": "Interface",
-        "nat": "Network Address Translation (NAT)",
-        "network_segmentation": "Network Segmentation (VLAN)",
-        "routing": "Routing",
-        "services": "Services",
-        "vlan": "VLAN",
-    }
-    return labels.get(value, value.replace("_", " ").title())
 
 
 @router.get("/domains", dependencies=[Depends(require_engineer)])
@@ -37,7 +23,7 @@ def list_configuration_domains(db: Session = Depends(get_db)):
         .order_by(NetworkPolicy.configuration_domain.asc())
         .all()
     )
-    return [{"value": row[0], "label": _domain_label(row[0])} for row in rows]
+    return [{"value": row[0], "label": configuration_domain_label(row[0])} for row in rows]
 
 
 @router.post("/generate")

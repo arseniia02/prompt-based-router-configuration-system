@@ -33,6 +33,20 @@ from .audit_service import create_audit_log
 
 
 
+def configuration_domain_label(value: str) -> str:
+    labels = {
+        "access_control": "Access Control List (ACL)",
+        "connectivity": "Connectivity",
+        "interface": "Interface",
+        "nat": "Network Address Translation (NAT)",
+        "network_segmentation": "Network Segmentation (VLAN)",
+        "routing": "Routing",
+        "services": "Services",
+        "vlan": "VLAN",
+    }
+    return labels.get(value, value.replace("_", " ").title())
+
+
 def _domain_mismatch(selected: str, required: str) -> str:
     target = required.replace("_", " ").title()
     return (f"No supported configuration operation matches this request under the active policies in {selected}. "
@@ -61,7 +75,8 @@ def process_configuration_request(db: Session, request_data) -> dict:
         context.append({"role": "user", "text": "\n".join([request_data.request_text, *refinements[:-1]])})
     extraction_text = "\n".join([request_data.request_text, *refinements])
     selected_domain = _normalize_value(request_data.configuration_domain)
-    policy_catalog = _active_policy_catalog(db)
+    active_catalog = _active_policy_catalog(db)
+    policy_catalog = active_catalog
     domain_hints = {}
     if selected_domain:
         for policy in policy_catalog:
@@ -72,11 +87,10 @@ def process_configuration_request(db: Session, request_data) -> dict:
     ai_intent = extract_intent_with_ai(
         latest,
         conversation_context=context,
-        domain_hints=domain_hints,
         provider=request_data.ai_provider,
         model=request_data.ai_model,
         selected_domain=selected_domain,
-        policy_catalog=policy_catalog,
+        policy_catalog=active_catalog,
     )
     if isinstance(ai_intent, dict) and ai_intent.get("error"):
         raise ValueError("The AI service could not process this message. Please try again.")
@@ -98,6 +112,7 @@ def process_configuration_request(db: Session, request_data) -> dict:
                               "I can explain networking concepts, inspect router state with authorization, "
                               "and help you review proposed changes, risks and verification results. "
                               "Which part would you like to explore?")
+            direct = None
         if ai_intent.get("request_type") in ("network_question", "application_help", "out_of_scope", "clarification"):
             # Informational replies cannot carry executable parameters or policy examples.
             ai_intent = {key: ai_intent.get(key) for key in ("request_type", "answer")}
@@ -131,13 +146,15 @@ def process_configuration_request(db: Session, request_data) -> dict:
     if kind not in (RequestType.CONFIGURATION_REQUEST, RequestType.CURRENT_STATE):
         answer = (message.answer or "").strip()
         if kind == RequestType.EXAMPLE_REQUEST:
-            allowed = {policy["intent_type"] for policy in policy_catalog
-                       if not re.search(r"\b(?:drop|deny|reject)\b",
-                                        (policy["intent_type"] + " " + policy.get("policy_name", "")).replace("_", " "), re.I)}
-            examples = [item["text"].strip() for item in message.examples
-                        if item.get("intent_type") in allowed and item.get("text", "").strip()]
+            domains = {p["intent_type"]: p["configuration_domain"] for p in active_catalog}
+            examples = []
+            for item in message.examples:
+                domain = domains.get(item.get("intent_type"))
+                text = item.get("text", "").strip()
+                if domain and text:
+                    examples.append(f"Configuration Domain: {configuration_domain_label(domain)}\n{text}")
             if not examples:
-                return _reply(kind, "I couldn't match an example to an active policy in this category. Try another category or operation.")
+                return _reply(kind, "I couldn't match an example to an active policy. Please specify the operation you want to see.")
             answer = "\n\n".join(filter(None, [answer, *examples]))
         return _reply(kind, answer or "Could you clarify what you would like to know?")
     if not request_data.router_id:
