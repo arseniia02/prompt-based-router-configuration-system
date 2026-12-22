@@ -26,7 +26,6 @@ For local development, open the [web application](http://127.0.0.1:5173/) after 
 | [backend/app/services](backend/app/services/) | AI integration, policy selection, template processing, approvals, deployment and audit logging. [Policy checks](backend/app/services/checks/) validate router state before and after changes. |
 | [backend/app/utils](backend/app/utils/) | SSH communication, credential resolution and security utilities. |
 | [databases](databases/README.md) | PostgreSQL schema, seed data, table relationships and migration order. |
-| [backend/tests](backend/tests/) | Isolated checks and privilege workflow tests. |
 
 ## Local configuration
 

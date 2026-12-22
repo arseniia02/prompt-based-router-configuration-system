@@ -2,7 +2,7 @@
 
 # DEVELOPER GUIDE FOR LOCAL INSTALLATION AND START-UP
 
-Install Git first if needed. Open PowerShell in the directory where you want to keep the project and run the following commands.
+Open PowerShell in the directory where you want to keep the project and run the following commands.
 
 ~~~powershell
 git clone https://github.com/arseniia02/prompt-based-router-configuration-system.git
