@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 
 class UserCreate(BaseModel):
@@ -8,21 +8,12 @@ class UserCreate(BaseModel):
     full_name: str | None = None
     role_code: str
     account_status: str = "active"
+    privilege_level: int = Field(default=1, ge=1, le=3)
+
+
+class UserPrivilegeUpdate(BaseModel):
+    privilege_level: int = Field(ge=1, le=3)
 
 
 class UserStatusUpdate(BaseModel):
     account_status: str
-
-
-class PasswordResetRequest(BaseModel):
-    temporary_password: str
-
-
-class UserOut(BaseModel):
-    user_id: str
-    username: str
-    email: str
-    full_name: str | None
-    role: str | None
-    account_status: str
-

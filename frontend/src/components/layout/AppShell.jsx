@@ -1,63 +1,44 @@
+import { useState } from "react";
+
 const adminNav = [
-  ["dashboard", "Dashboard"],
-  ["users", "User Management"],
-  ["routers", "Router Connections"],
-  ["audit", "Audit Logs"],
-  ["account", "Account Settings"]
+  ["dashboard", "Dashboard"], ["users", "User Management"], ["routers", "Router Connections"],
+  ["approvals", "Approval Requests"], ["audit", "Audit Logs"]
 ];
-
-const engineerNav = [
-  ["chat", "Chat Workspace"]
-];
-
-const engineerUtilityNav = [
-  ["account", "Account"],
-  ["help", "Help"]
-];
+const engineerNav = [["chat", "Chat Workspace"], ["requests", "My Requests"]];
 
 export function AppShell({ role, user, currentPage, onNavigate, onLogout, children }) {
-  const navItems = role === "ADMIN" ? adminNav : engineerNav;
-  const displayName = user?.username || user?.email || "Authorized User";
-  const utilityItems = role === "ADMIN" ? [] : engineerUtilityNav;
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const isAdmin = role === "ADMIN";
+  const navigation = (items) => items.map(([key, label]) => (
+    <button key={key} aria-current={currentPage === key ? "page" : undefined} onClick={() => {
+      onNavigate(key);
+      if (window.innerWidth < 768) setSidebarOpen(false);
+    }}>{label}</button>
+  ));
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      <header className="flex h-14 items-center gap-3 border-b border-slate-200 bg-white px-6">
-        <div className="grid h-7 w-7 place-items-center rounded border border-blue-200 bg-blue-50 text-sm font-bold text-primary">N</div>
-        <strong className="text-sm text-slate-950">Prompt-Based Network Intelligence Application for Automation of Network Router Configuration</strong>
-        <span className="ml-auto text-sm text-slate-600">{displayName}</span>
+    <div className="app-shell">
+      <header className="app-header">
+        <button type="button" className="btn sidebar-toggle" aria-label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+          aria-expanded={sidebarOpen} aria-controls="app-navigation" title={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+          onClick={() => setSidebarOpen(!sidebarOpen)}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" />
+          </svg>
+        </button>
+        <span className="app-mark" aria-hidden="true">N</span>
+        <strong className="text-sm">Prompt-Based Network Intelligence Application</strong>
+        <span className="app-username">{user.username}</span>
       </header>
-      <div className="grid min-h-[calc(100vh-3.5rem)] grid-cols-[220px_1fr]">
-        <aside className="flex flex-col justify-between border-r border-slate-200 bg-white p-4">
-          <nav className="grid gap-1">
-            {navItems.map(([key, label]) => (
-              <button
-                key={key}
-                className={`rounded px-3 py-2 text-left text-sm font-medium ${currentPage === key ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50"}`}
-                onClick={() => onNavigate(key)}
-              >
-                {label}
-              </button>
-            ))}
+      <div className={`app-body${sidebarOpen ? " sidebar-open" : ""}`}>
+        {sidebarOpen && <aside className="app-sidebar" id="app-navigation">
+          <nav aria-label="Workspace">{navigation(isAdmin ? adminNav : engineerNav)}</nav>
+          <nav aria-label="Account" className="app-sidebar-bottom">
+            {navigation(isAdmin ? [["account", "Account Settings"]] : [["account", "Account Settings"], ["help", "Help"]])}
+            <button onClick={onLogout}>Logout</button>
           </nav>
-          <div className="border-t border-slate-200 pt-4">
-            <nav className="grid gap-1">
-              {utilityItems.map(([key, label]) => (
-                <button
-                  key={key}
-                  className={`rounded px-3 py-2 text-left text-sm font-medium ${currentPage === key ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50"}`}
-                  onClick={() => onNavigate(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </nav>
-            <button className="mt-2 rounded px-3 py-2 text-left text-sm font-medium text-red-600 hover:bg-red-50" onClick={onLogout}>
-              Logout
-            </button>
-          </div>
-        </aside>
-        <main className="p-7">{children}</main>
+        </aside>}
+        <main className="app-content" key={currentPage}>{children}</main>
       </div>
     </div>
   );

@@ -2,6 +2,34 @@
 @tailwind components;
 @tailwind utilities;
 
+.app-shell { display: grid; height: 100dvh; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
+.app-header { display: flex; align-items: center; gap: .75rem; min-height: 3.5rem; padding: .5rem 1.25rem; border-bottom: 1px solid #d1e2d9; background: white; }
+.app-header strong, .app-username { overflow-wrap: anywhere; }
+.app-username { margin-left: auto; font-size: .875rem; color: #475569; }
+.app-mark { display: grid; place-items: center; flex: 0 0 1.875rem; height: 1.875rem; border: 1px solid #a9d8bf; border-radius: 4px; background: #eaf7ef; color: #267153; font-weight: 700; }
+.sidebar-toggle.btn { width: 2.5rem; flex: 0 0 2.5rem; padding: 0; color: #174b3b; }
+.app-body { position: relative; display: grid; min-height: 0; grid-template-columns: minmax(0,1fr); }
+.app-body.sidebar-open { grid-template-columns: 220px minmax(0,1fr); }
+.app-sidebar { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: #174b3b; color: white; padding: .85rem; }
+.app-sidebar nav { display: grid; gap: .25rem; }
+.app-sidebar button { width: 100%; padding: .55rem .75rem; border-radius: 4px; text-align: left; font-size: .875rem; font-weight: 600; }
+.app-sidebar button:hover { background: #205e49; }
+.app-sidebar button[aria-current="page"] { color: #143c30; background: #d5eee0; }
+.app-sidebar-bottom { margin-top: auto; padding-top: .75rem; border-top: 1px solid #4d7669; }
+.app-content { min-width: 0; min-height: 0; overflow: auto; padding: 1.5rem; }
+.audit-table tbody tr:nth-child(even) { background: #f2f7f4; }
+.audit-table th { background: #eaf7ef; }
+.request-table th { width: 12.5%; white-space: normal; }
+.request-table tbody tr:has([aria-expanded="true"]) { background: #eaf7ef; }
+.workflow-overlay { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: 1rem; background: rgb(17 24 39 / 34%); }
+.workflow-dialog { width: 100%; max-height: calc(100dvh - 2rem); overflow: auto; background: white; border-radius: 8px; padding: 1.5rem; box-shadow: 0 16px 48px #182e2440; }
+@media (max-width: 767px) {
+  .app-body.sidebar-open { grid-template-columns: minmax(0,1fr); }
+  .app-sidebar { position: absolute; z-index: 10; inset: 0 auto 0 0; width: min(220px, 85vw); }
+  .app-content { padding: .85rem; }
+  .app-header { padding-inline: .75rem; gap: .5rem; }
+}
+
 @layer base {
   body {
     @apply bg-slate-50 text-slate-900 antialiased;
@@ -53,7 +81,7 @@
   }
 
   .engineer-workspace {
-    @apply grid h-[calc(100vh-7rem)] gap-5 overflow-hidden xl:grid-cols-[minmax(0,1fr)_320px];
+    @apply grid h-[calc(100dvh-6.5rem)] min-h-[26rem] gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(230px,26%)];
   }
 
   .workspace-thread {
@@ -183,6 +211,7 @@
   }
 
   .device-context {
+    overflow: auto;
     @apply grid content-start gap-0 overflow-hidden rounded-md border border-slate-200 bg-white;
   }
 

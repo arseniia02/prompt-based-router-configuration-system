@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AppShell } from "./components/layout/AppShell.jsx";
-import { checkInitialAdminExists } from "./services/authApi.js";
+import { checkInitialAdminExists, getCurrentUser, logout } from "./services/authApi.js";
 import { LandingPage } from "./pages/auth/LandingPage.jsx";
 import { LoginPage } from "./pages/auth/LoginPage.jsx";
 import { RegistrationPage } from "./pages/auth/RegistrationPage.jsx";
@@ -12,16 +12,33 @@ import { AdminAccountSettingsPage } from "./pages/admin/AdminAccountSettingsPage
 import { ChatWorkspacePage } from "./pages/engineer/ChatWorkspacePage.jsx";
 import { EngineerAccountSettingsPage } from "./pages/engineer/EngineerAccountSettingsPage.jsx";
 import { HelpRulesPage } from "./pages/engineer/HelpRulesPage.jsx";
+import { RequestListPage } from "./pages/RequestViews.jsx";
 
 export function App() {
   const [adminExists, setAdminExists] = useState(null);
   const [currentUser, setCurrentUser] = useState(null);
   const [publicPage, setPublicPage] = useState("landing");
   const [page, setPage] = useState("dashboard");
+  const [deploymentRequestId, setDeploymentRequestId] = useState("");
   const [accessError, setAccessError] = useState("");
 
   useEffect(() => {
     checkInitialAdminExists().then(setAdminExists);
+    if (sessionStorage.getItem("access_token")) {
+      getCurrentUser().then((user) => {
+        if (user && sessionStorage.getItem("access_token")) {
+          setCurrentUser(user);
+          setPage(getDefaultPage(user));
+        }
+      });
+    }
+    const expire = () => {
+      setCurrentUser(null);
+      setPublicPage("login");
+      setAccessError("Your session expired. Please log in again.");
+    };
+    window.addEventListener("session-expired", expire);
+    return () => window.removeEventListener("session-expired", expire);
   }, []);
 
   if (!currentUser) {
@@ -57,6 +74,7 @@ export function App() {
             setPublicPage("login");
           }}
           onBackToLanding={() => setPublicPage("landing")}
+          onLogin={() => setPublicPage("login")}
         />
       );
     }
@@ -86,13 +104,21 @@ export function App() {
       user={currentUser}
       currentPage={page}
       onNavigate={setPage}
-      onLogout={() => {
+      onLogout={async () => {
+        await logout();
         setCurrentUser(null);
         setPage("dashboard");
         setPublicPage("landing");
       }}
     >
-      {role === "ADMIN" ? renderAdminPage(page, currentUser) : renderEngineerPage(page, currentUser)}
+      {role === "ADMIN" ? renderAdminPage(page, currentUser, setCurrentUser) : renderEngineerPage(page, currentUser, setCurrentUser, {
+        deploymentRequestId,
+        onProceedToDeployment: (id) => {
+          setDeploymentRequestId(id);
+          setPage("chat");
+        },
+        onDeploymentRequestOpened: () => setDeploymentRequestId("")
+      })}
     </AppShell>
   );
 }
@@ -111,16 +137,19 @@ function isActiveUser(user) {
   return status === "active";
 }
 
-function renderAdminPage(page, user) {
+function renderAdminPage(page, user, onUpdated) {
   if (page === "users") return <UserManagementPage />;
   if (page === "routers") return <RouterConnectionsPage />;
   if (page === "audit") return <AuditLogsPage />;
-  if (page === "account") return <AdminAccountSettingsPage user={user} />;
+  if (page === "approvals") return <RequestListPage admin />;
+  if (page === "account") return <AdminAccountSettingsPage user={user} onUpdated={onUpdated} />;
   return <AdminDashboard />;
 }
 
-function renderEngineerPage(page, user) {
-  if (page === "account") return <EngineerAccountSettingsPage user={user} />;
+function renderEngineerPage(page, user, onUpdated, deployment) {
+  if (page === "account") return <EngineerAccountSettingsPage user={user} onUpdated={onUpdated} />;
   if (page === "help") return <HelpRulesPage />;
-  return <ChatWorkspacePage user={user} />;
+  if (page === "requests") return <RequestListPage onProceedToDeployment={deployment.onProceedToDeployment} />;
+  return <ChatWorkspacePage deploymentRequestId={deployment.deploymentRequestId}
+    onDeploymentRequestOpened={deployment.onDeploymentRequestOpened} />;
 }

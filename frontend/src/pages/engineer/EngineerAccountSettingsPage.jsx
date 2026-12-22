@@ -1,44 +1,80 @@
+import { useState } from "react";
 import { InfoCard } from "../../components/cards/InfoCard.jsx";
-import { StatusBadge } from "../../components/cards/StatusBadge.jsx";
 import { TextField } from "../../components/forms/TextField.jsx";
-import { displayValue } from "../../utils/formatters.js";
+import { changePassword, saveProfile } from "../../services/authApi.js";
 
-export function AccountSettingsContent({ user }) {
-  return (
-    <div className="grid max-w-4xl gap-5">
-      <header>
-        <h1 className="page-title">Account Settings</h1>
-        <p className="page-note">Account data is loaded from the authenticated backend session.</p>
-      </header>
+const blankPasswords = {current: "", next: "", confirm: ""};
+const levels = ["Low", "Medium", "High"];
+
+export function AccountSettingsContent({ user, onUpdated }) {
+  const [profile, setProfile] = useState({full_name: user.full_name || "", username: user.username, email: user.email});
+  const [passwords, setPasswords] = useState(blankPasswords);
+  const [profileStatus, setProfileStatus] = useState("");
+  const [passwordStatus, setPasswordStatus] = useState("");
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const role = user.role_code || user.role;
+
+  async function submitProfile(event) {
+    event.preventDefault();
+    setProfileBusy(true);
+    const result = await saveProfile(profile);
+    setProfileBusy(false);
+    if (result?.error) setProfileStatus(result.message);
+    else {
+      setProfileStatus("Personal information saved.");
+      onUpdated(result);
+    }
+  }
+
+  async function submitPassword(event) {
+    event.preventDefault();
+    if (passwords.next !== passwords.confirm) {
+      setPasswordStatus("New passwords do not match.");
+      return;
+    }
+    setPasswordBusy(true);
+    const result = await changePassword(passwords.current, passwords.next);
+    setPasswordBusy(false);
+    setPasswordStatus(result?.error ? result.message : "Password changed.");
+    if (!result?.error) setPasswords(blankPasswords);
+  }
+
+  return <div className="mx-auto grid max-w-7xl gap-5">
+    <header>
+      <h1 className="page-title">Account Settings</h1>
+      <p className="page-note">Manage your personal information and password.</p>
+    </header>
+    <div className="grid gap-5 xl:grid-cols-2">
       <InfoCard title="Personal Information">
-        <div className="grid gap-4 md:grid-cols-2">
-          <TextField label="Full Name" value={displayValue(user?.full_name, "")} disabled />
-          <TextField label="Username" value={displayValue(user?.username, "")} disabled />
-          <TextField label="Email" value={displayValue(user?.email, "")} disabled />
-          <TextField label="Role" value={displayValue(user?.role_code || user?.role, "")} disabled />
-          <TextField label="Account Status" value={displayValue(user?.account_status, "")} disabled />
-        </div>
+        <form className="grid gap-4 sm:grid-cols-2" onSubmit={submitProfile}>
+          <TextField label="Full Name" value={profile.full_name} onChange={(full_name) => setProfile({...profile, full_name})} />
+          <TextField label="Username" value={profile.username} required onChange={(username) => setProfile({...profile, username})} />
+          <TextField label="Email" type="email" value={profile.email} required onChange={(email) => setProfile({...profile, email})} />
+          <div className="field text-sm"><span>Role</span><strong className="break-all">{role}</strong></div>
+          <div className="field text-sm"><span>Account Status</span><strong>{user.account_status}</strong></div>
+          {role === "NETWORK_ENGINEER" && <div className="field text-sm"><span>Configuration Privilege</span>
+            <strong>Level {user.privilege_level} ({levels[user.privilege_level - 1]})</strong></div>}
+          <div className="sm:col-span-2"><button className="btn btn-primary" disabled={profileBusy}>Save Personal Information</button></div>
+          {profileStatus && <p className="text-sm sm:col-span-2" role="status">{profileStatus}</p>}
+        </form>
       </InfoCard>
-      <InfoCard title="Security & Authentication">
-        <div className="flex items-center justify-between border-b border-slate-100 py-3">
-          <div>
-            <strong>Password Management</strong>
-            <p className="text-sm text-slate-600">Passwords are never shown after creation.</p>
-          </div>
-          <button className="btn">Change Password</button>
-        </div>
-        <div className="flex items-center justify-between py-3">
-          <div>
-            <strong>Multi-Factor Authentication</strong>
-            <p className="text-sm text-slate-600">Used for deployment authorization when enabled by backend.</p>
-          </div>
-          <StatusBadge label={user?.mfa_enabled ? "Enabled" : "Not enabled"} tone={user?.mfa_enabled ? "active" : "neutral"} />
-        </div>
+      <InfoCard title="Change Password">
+        <form className="grid gap-4" onSubmit={submitPassword}>
+          {[["current", "Current Password"], ["next", "New Password"], ["confirm", "Confirm New Password"]].map(([key, label]) =>
+            <label className="field" key={key}><span>{label}</span>
+              <input type="password" autoComplete={key === "current" ? "current-password" : "new-password"} required
+                minLength={key === "current" ? undefined : 8} maxLength={1024} value={passwords[key]}
+                onChange={(event) => setPasswords({...passwords, [key]: event.target.value})} />
+            </label>)}
+          <div><button className="btn btn-primary" disabled={passwordBusy}>Change Password</button></div>
+          {passwordStatus && <p className="text-sm" role="status">{passwordStatus}</p>}
+        </form>
       </InfoCard>
     </div>
-  );
+  </div>;
 }
 
-export function EngineerAccountSettingsPage({ user }) {
-  return <AccountSettingsContent user={user} />;
+export function EngineerAccountSettingsPage(props) {
+  return <AccountSettingsContent {...props} />;
 }

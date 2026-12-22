@@ -5,7 +5,8 @@ import { StatusBadge } from "../../components/cards/StatusBadge.jsx";
 import { DataTable } from "../../components/tables/DataTable.jsx";
 import { TextField } from "../../components/forms/TextField.jsx";
 import { SelectField } from "../../components/forms/SelectField.jsx";
-import { displayValue, formatDateTime } from "../../utils/formatters.js";
+import { displayValue } from "../../utils/formatters.js";
+import { requestTime } from "../RequestViews.jsx";
 
 const emptyRouter = {
   router_code: "",
@@ -30,6 +31,8 @@ export function RouterConnectionsPage() {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [testingRouterId, setTestingRouterId] = useState(null);
+  const [testNotice, setTestNotice] = useState("");
 
   useEffect(() => {
     getRouters().then((result) => {
@@ -72,19 +75,18 @@ export function RouterConnectionsPage() {
     setNotice(secret ? "Router saved. Secret was sent to backend and stored as an environment reference." : "Router saved.");
   }
 
-  async function runConnectionTest() {
-    if (!form.router_id) {
-      setNotice("Save or select a router before testing the connection.");
-      return;
+  async function runConnectionTest(router) {
+    if (testingRouterId) return;
+    setTestingRouterId(router.router_id);
+    setTestNotice(`Testing ${router.router_code}…`);
+    try {
+      const result = await testRouterConnection(router.router_id);
+      const message = result?.message || result?.error || "No connection test result was returned.";
+      setTestNotice(`${router.router_code}: ${message}`);
+      await loadRouters();
+    } finally {
+      setTestingRouterId(null);
     }
-    const result = await testRouterConnection(form.router_id, { secret_value: form.secret || undefined });
-    if (result?.error || !result) {
-      setNotice("Cannot test connection because backend is unavailable.");
-      return;
-    }
-    setForm({ ...form, secret: "" });
-    await loadRouters();
-    setNotice(result.message || "Connection test completed by backend.");
   }
 
   return (
@@ -106,10 +108,25 @@ export function RouterConnectionsPage() {
               { header: "Management IP", render: (row) => displayValue(row.management_ip) },
               { header: "Vendor", render: (row) => displayValue(row.vendor) },
               { header: "Connection Status", render: (row) => <StatusBadge label={displayValue(row.connection_status, "Unknown")} tone={row.connection_status === "reachable" ? "reachable" : "neutral"} /> },
-              { header: "Last Connection Test", render: (row) => formatDateTime(row.last_connection_test) }
+              { header: "Last Connection Test", render: (row) => requestTime(row.last_connection_test) },
+              { header: "Actions", render: (row) => (
+                <div className="flex flex-wrap gap-2">
+                  <button className="btn min-h-8 px-2" type="button" onClick={() => {
+                    setForm({ ...emptyRouter, ...row, secret: "" });
+                    setNotice("");
+                  }}>
+                    Edit
+                  </button>
+                  <button className="btn min-h-8 px-2" type="button" disabled={Boolean(testingRouterId)}
+                    aria-label={`Test connection for ${row.router_code}`} onClick={() => runConnectionTest(row)}>
+                    {testingRouterId === row.router_id ? "Testing…" : "Test Connection"}
+                  </button>
+                </div>
+              ) }
             ]}
           />
         )}
+        {testNotice && <p className="mt-4 text-sm text-slate-600" role="status">{testNotice}</p>}
       </InfoCard>
       <InfoCard title="Router Form">
         <form className="grid gap-4 md:grid-cols-2" onSubmit={submit}>
@@ -128,8 +145,7 @@ export function RouterConnectionsPage() {
           <TextField label="Password or SSH Key Secret" type="password" value={form.secret} onChange={(value) => update("secret", value)} placeholder="Sent to backend only" />
           <SelectField label="Administrative Status" value={form.administrative_status} onChange={(value) => update("administrative_status", value)} options={[{ value: "active", label: "Active" }, { value: "disabled", label: "Disabled" }]} />
           <div className="flex gap-3 md:col-span-2">
-            <button className="btn btn-primary" type="submit">Save Router</button>
-            <button className="btn" type="button" onClick={runConnectionTest}>Test Connection</button>
+            <button className="btn btn-primary" type="submit" disabled={Boolean(testingRouterId)}>Save Router</button>
             <button className="btn btn-danger" type="button">Disable Router</button>
           </div>
         </form>

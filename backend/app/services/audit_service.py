@@ -14,11 +14,14 @@ def create_audit_log(
     event_summary: str,
     user_id=None,
     router_id=None,
+    request_id=None,
     event_details: dict | None = None,
+    commit: bool = True,
 ) -> AuditLog:
     record = AuditLog(
         user_id=user_id,
         router_id=router_id,
+        request_id=request_id,
         event_type=event_type,
         event_category=event_category,
         event_status=event_status,
@@ -26,13 +29,10 @@ def create_audit_log(
         event_details=event_details or {},
     )
     db.add(record)
-    db.commit()
-    db.refresh(record)
+    if commit:
+        db.commit()
+        db.refresh(record)
     return record
-
-
-def list_audit_logs(db: Session, limit: int = 100) -> list[AuditLog]:
-    return db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit).all()
 
 
 def audit_log_to_dict(db: Session, row: AuditLog) -> dict:
@@ -44,6 +44,7 @@ def audit_log_to_dict(db: Session, row: AuditLog) -> dict:
         "username": user.username if user else None,
         "router_id": str(row.router_id) if row.router_id else None,
         "router_code": router.router_code if router else None,
+        "request_id": str(row.request_id) if row.request_id else None,
         "event_type": row.event_type,
         "event_category": row.event_category,
         "event_status": row.event_status,

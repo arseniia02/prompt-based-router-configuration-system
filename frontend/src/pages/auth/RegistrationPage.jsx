@@ -2,7 +2,7 @@ import { useState } from "react";
 import { createInitialAdmin } from "../../services/authApi.js";
 import { TextField } from "../../components/forms/TextField.jsx";
 
-export function RegistrationPage({ adminExists, onCreated, onBackToLanding }) {
+export function RegistrationPage({ adminExists, onCreated, onBackToLanding, onLogin }) {
   const [form, setForm] = useState({ fullName: "", username: "", email: "", password: "", confirmPassword: "" });
   const [error, setError] = useState("");
 
@@ -46,7 +46,7 @@ export function RegistrationPage({ adminExists, onCreated, onBackToLanding }) {
           <TextField label="Password" type="password" value={form.password} onChange={(value) => update("password", value)} required />
           <TextField label="Confirm Password" type="password" value={form.confirmPassword} onChange={(value) => update("confirmPassword", value)} required />
         </div>
-        {adminExists === true && <p className="mt-4 rounded bg-amber-50 p-3 text-sm text-amber-700">Administrator already exists. Please log in.</p>}
+        {adminExists === true && <p className="mt-4 rounded bg-amber-50 p-3 text-sm text-amber-700">Administrator already exists. <button className="font-semibold text-primary underline" type="button" onClick={onLogin}>Please log in.</button></p>}
         {adminExists === null && <p className="mt-4 rounded bg-amber-50 p-3 text-sm text-amber-700">Administrator setup status cannot be verified. Start the backend and PostgreSQL, then try again.</p>}
         {error && <p className="mt-4 rounded bg-red-50 p-3 text-sm text-red-700">{error}</p>}
         <button className="btn btn-primary mt-5 w-full" type="submit" disabled={adminExists === true}>Create Account</button>

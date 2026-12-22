@@ -1,263 +1,192 @@
-def _raw_text(state: dict) -> str:
-    return "\n".join(str(value) for value in (state.get("raw_command_outputs") or {}).values()).lower()
+import re
+import shlex
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
+from .dns_checks import check_dns
+from .interface_checks import ETHERNET_QUERY, _interface_addresses
 
 
-def static_route_absent(state: dict, parameters: dict) -> dict:
-    destination = parameters.get("destination_cidr")
-    routes = state.get("routing_data", {}).get("static_routes", [])
-    exists = any(route.get("destination_cidr") == destination for route in routes if isinstance(route, dict))
-    exists = exists or bool(destination and destination.lower() in _raw_text(state))
-    return {"passed": not exists, "message": "Static route destination is available." if not exists else "Static route already exists."}
+ROUTE_QUERY = 'show configuration commands | match "protocols static route"'
+WAN_REMOVE = "delete_configure_wan_static_configuration"
+WAN_INTENTS = {"configure_wan_static", WAN_REMOVE}
+ROUTE_INTENTS = WAN_INTENTS | {
+    "add_static_route", "remove_static_route", "change_static_route_next_hop",
+    "add_default_route", "remove_default_route", "delete_change_static_route_next_hop_configuration",
+    "delete_add_static_route_configuration", "delete_remove_static_route_configuration",
+    "delete_add_default_route_configuration", "delete_remove_default_route_configuration",
+}
 
 
-def static_route_present(state: dict, parameters: dict) -> dict:
-    destination = parameters.get("destination_cidr")
-    next_hop = parameters.get("next_hop")
-    routes = state.get("routing_data", {}).get("static_routes", [])
-    exists = any(
-        route.get("destination_cidr") == destination and route.get("next_hop") == next_hop
-        for route in routes
-        if isinstance(route, dict)
-    )
-    raw = _raw_text(state)
-    exists = exists or bool(destination and destination.lower() in raw and (not next_hop or next_hop.lower() in raw))
-    return {"passed": exists, "message": "Expected static route is present." if exists else "Expected static route is missing."}
-
-
-def static_route_exists_before_delete(state: dict, parameters: dict) -> dict:
-    destination = parameters.get("destination_cidr") or "0.0.0.0/0"
-    routes = state.get("routing_data", {}).get("static_routes", [])
-    default_route = state.get("routing_data", {}).get("default_route")
-    exists = any(route.get("destination_cidr") == destination for route in routes if isinstance(route, dict))
-    if destination == "0.0.0.0/0" and default_route:
-        exists = True
-    exists = exists or bool(destination and destination.lower() in _raw_text(state))
-    return {"passed": exists, "message": "Route exists and can be deleted." if exists else "Route is missing; delete cannot proceed."}
-
-
-def default_route_exists_before_delete(state: dict, parameters: dict) -> dict:
-    return static_route_exists_before_delete(state, {"destination_cidr": "0.0.0.0/0", **parameters})
-
-
-
-def default_route_duplicate_or_different_next_hop(state: dict, parameters: dict) -> dict:
-    wan_interface = str(parameters.get("wan_interface") or "").strip()
-    wan_ip_cidr = str(parameters.get("wan_ip_cidr") or "").strip()
-    gateway = str(parameters.get("isp_gateway") or parameters.get("default_gateway") or "").strip()
-
-    requested_ip_present = _interface_address_present_in_state(state, wan_interface, wan_ip_cidr)
-    interface_ip = _interface_address_from_state(state, wan_interface)
-    different_interface_ip = bool(interface_ip and wan_ip_cidr and interface_ip != wan_ip_cidr)
-
-    default_hops = _default_route_next_hops(state)
-    same_default_route = bool(gateway and gateway.lower() in default_hops)
-    different_default_route = bool(gateway and default_hops and gateway.lower() not in default_hops)
-
-    if different_interface_ip:
-        return {
-            "passed": False,
-            "message": f"WAN interface {wan_interface} already has a different address ({interface_ip}); requested {wan_ip_cidr}.",
-            "details": {
-                "requested_wan_interface": wan_interface,
-                "requested_wan_ip_cidr": wan_ip_cidr,
-                "existing_wan_ip_cidr": interface_ip,
-                "requested_gateway": gateway,
-                "existing_default_route_next_hops": sorted(default_hops),
-                "conflict_reason": "different_interface_address",
-            },
-        }
-
-    if different_default_route:
-        return {
-            "passed": False,
-            "message": f"A default route already exists with a different next hop; requested {gateway}.",
-            "details": {
-                "requested_wan_interface": wan_interface,
-                "requested_wan_ip_cidr": wan_ip_cidr,
-                "requested_gateway": gateway,
-                "existing_default_route_next_hops": sorted(default_hops),
-                "conflict_reason": "different_default_route_next_hop",
-            },
-        }
-
-    if requested_ip_present and same_default_route:
-        return {
-            "passed": False,
-            "message": f"WAN static configuration already exists for {wan_interface} with {wan_ip_cidr} and default route {gateway}; deployment is not needed.",
-            "details": {
-                "requested_wan_interface": wan_interface,
-                "requested_wan_ip_cidr": wan_ip_cidr,
-                "requested_gateway": gateway,
-                "existing_default_route_next_hops": sorted(default_hops),
-                "conflict_reason": "same_wan_static_object_already_configured",
-            },
-        }
-
-    return {
-        "passed": True,
-        "message": f"No conflicting WAN static address or default route was found for {wan_interface}.",
-        "details": {
-            "requested_wan_interface": wan_interface,
-            "requested_wan_ip_cidr": wan_ip_cidr,
-            "requested_gateway": gateway,
-            "existing_wan_ip_cidr": interface_ip,
-            "existing_default_route_next_hops": sorted(default_hops),
-            "conflict_reason": None,
-        },
-    }
-
-
-def wan_static_ip_default_route_and_dns_present(state: dict, parameters: dict) -> dict:
-    wan_interface = str(parameters.get("wan_interface") or "").strip()
-    wan_ip_cidr = str(parameters.get("wan_ip_cidr") or "").strip()
-    gateway = str(parameters.get("isp_gateway") or parameters.get("default_gateway") or "").strip()
-    dns_servers = parameters.get("dns_servers") or []
-    if isinstance(dns_servers, str):
-        dns_servers = [dns_servers]
-    raw = _raw_text(state)
-
-    ip_present = _interface_address_present_in_state(state, wan_interface, wan_ip_cidr)
-    gateway_present = bool(gateway and gateway.lower() in _default_route_next_hops(state)) or bool(gateway and gateway.lower() in raw and "0.0.0.0/0" in raw)
-    missing_dns = [str(item) for item in dns_servers if str(item).strip() and str(item).lower() not in raw]
-    dns_ok = not missing_dns
-    passed = ip_present and gateway_present and dns_ok
-
-    return {
-        "passed": passed,
-        "message": (
-            f"WAN static configuration is present on {wan_interface} with {wan_ip_cidr}, default route {gateway}, and expected DNS values."
-            if passed
-            else "WAN static post-deployment verification did not find all expected interface, default route, or DNS values."
-        ),
-        "details": {
-            "requested_wan_interface": wan_interface,
-            "requested_wan_ip_cidr": wan_ip_cidr,
-            "requested_gateway": gateway,
-            "ip_present": ip_present,
-            "gateway_present": gateway_present,
-            "missing_dns_servers": missing_dns,
-        },
-    }
-
-
-def wan_static_absent(state: dict, parameters: dict) -> dict:
-    wan_interface = str(parameters.get("wan_interface") or "").strip()
-    wan_ip_cidr = str(parameters.get("wan_ip_cidr") or "").strip()
-    gateway = str(parameters.get("isp_gateway") or parameters.get("default_gateway") or "").strip()
-    raw = _raw_text(state)
-
-    ip_present = _interface_address_present_in_state(state, wan_interface, wan_ip_cidr)
-    gateway_present = bool(gateway and gateway.lower() in _default_route_next_hops(state)) or bool(gateway and gateway.lower() in raw and "0.0.0.0/0" in raw)
-    matched = []
-    if ip_present and wan_ip_cidr:
-        matched.append(wan_ip_cidr)
-    if gateway_present and gateway:
-        matched.append(gateway)
-    passed = not matched
-
-    return {
-        "passed": passed,
-        "message": (
-            "WAN static delete verification passed; the configured address/default-route values are absent."
-            if passed
-            else f"WAN static delete verification failed; collected router output still contains {', '.join(matched)}."
-        ),
-        "details": {
-            "requested_wan_interface": wan_interface,
-            "requested_wan_ip_cidr": wan_ip_cidr,
-            "requested_gateway": gateway,
-            "matched_values": matched,
-            "expected_post_state": "wan_static_values_absent_after_delete",
-        },
-    }
-
-
-def _interface_address_present_in_state(state: dict, interface: str, address: str) -> bool:
-    if not interface or not address:
-        return False
-    interface_lower = interface.lower()
-    address_lower = address.lower()
-    interfaces = state.get("interfaces_data", {}).get("interfaces", [])
-    for item in interfaces:
-        if not isinstance(item, dict):
+def _route_evidence(outputs, destination, interface=None):
+    config = outputs.get(ROUTE_QUERY, outputs.get("show configuration commands"))
+    table = outputs.get("show ip route")
+    if not isinstance(config, str) or not isinstance(table, str) or not table.strip():
+        raise ValueError
+    if ROUTE_QUERY not in outputs and not config.strip():
+        raise ValueError  # Only a successful filtered query can legitimately be empty.
+    configured, hops, selected = False, set(), set()
+    for line in config.splitlines():
+        line = line.strip()
+        if not line:
             continue
-        name = str(item.get("name") or item.get("interface") or "").lower()
-        addresses = item.get("addresses") or item.get("ip_addresses") or item.get("address") or []
-        if isinstance(addresses, str):
-            addresses = [addresses]
-        if name == interface_lower and any(str(value).lower() == address_lower for value in addresses):
-            return True
-    raw = _raw_text(state)
-    return bool(
-        f"set interfaces ethernet {interface_lower} address '{address_lower}'" in raw
-        or f"set interfaces ethernet {interface_lower} address {address_lower}" in raw
-        or _interface_address_from_state(state, interface_lower).lower() == address_lower
-    )
-
-
-def _interface_address_from_state(state: dict, interface: str) -> str:
-    if not interface:
-        return ""
-    interface_lower = interface.lower()
-    interfaces = state.get("interfaces_data", {}).get("interfaces", [])
-    for item in interfaces:
-        if not isinstance(item, dict):
+        if not line.startswith("set "):
+            raise ValueError
+        if not line.startswith("set protocols static route "):
             continue
-        name = str(item.get("name") or item.get("interface") or "").lower()
-        if name != interface_lower:
+        parts = shlex.split(line)
+        if parts[4] != destination:
             continue
-        addresses = item.get("addresses") or item.get("ip_addresses") or item.get("address") or []
-        if isinstance(addresses, str):
-            addresses = [addresses]
-        for value in addresses:
-            value = str(value).strip()
-            if value and value != "-":
-                return value
-    raw = _raw_text(state)
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not (stripped == interface_lower or stripped.startswith(interface_lower + " ")):
-            continue
-        parts = stripped.split()
-        if len(parts) > 1 and parts[1] != "-":
-            return parts[1]
-    return ""
+        configured = True
+        if parts[5:6] == ["next-hop"]:
+            hops.add(str(IPv4Address(parts[6])))
+
+    # FRR can print additional equal-cost next hops on continuation lines.
+    current = False
+    valid = False
+    for line in table.splitlines():
+        row = re.match(r"^\s*([A-Z])([a-z>*]+)?\s+([0-9.]+/\d+)\s+", line)
+        if row:
+            valid = True
+            current = row[1] == "S" and row[3] == destination and ">" in (row[2] or "")
+        elif not re.match(r"^\s+\*?\s*(?:\[\d+/\d+\]\s+)?via ", line):
+            current = False
+        if current:
+            via = re.search(r"\bvia\s+([0-9.]+)(?=,|\s|$)", line)
+            if via and (interface is None or re.match(
+                rf"[,\s]+{re.escape(interface)}(?:[,\s]|$)", line[via.end():]
+            )):
+                selected.add(str(IPv4Address(via[1])))
+    if not valid:
+        raise ValueError
+    return configured, hops, selected
 
 
-def _default_route_next_hops(state: dict) -> set[str]:
-    hops: set[str] = set()
-    routing = state.get("routing_data", {}) or {}
-    default_route = routing.get("default_route")
-    if isinstance(default_route, dict):
-        for key in ("next_hop", "gateway", "via"):
-            value = default_route.get(key)
-            if value:
-                hops.add(str(value).lower())
-    elif default_route:
-        hops.update(_extract_ipv4_values(str(default_route)))
+def check_route(state, parameters, intent, *, precheck):
+    def fail(reason):
+        return {"passed": False, "message": reason}
 
-    for route in routing.get("static_routes", []) or []:
-        if not isinstance(route, dict):
-            continue
-        destination = str(route.get("destination_cidr") or route.get("destination") or "")
-        if destination != "0.0.0.0/0":
-            continue
-        for key in ("next_hop", "gateway", "via"):
-            value = route.get(key)
-            if value:
-                hops.add(str(value).lower())
+    default = "default_route" in intent
+    adding = intent.startswith("add_")
+    changing = intent == "change_static_route_next_hop"
+    try:
+        dest = "0.0.0.0/0" if default else parameters["destination_cidr"]
+        if "/" not in dest or str(IPv4Network(dest)) != dest:
+            return fail("Provide a valid IPv4 destination network in CIDR notation.")
+        if not default and dest == "0.0.0.0/0":
+            return fail("Use the default route operation for 0.0.0.0/0.")
+        configured, hops, selected = _route_evidence(state.get("raw_command_outputs") or {}, dest)
+        if adding or changing:
+            key = "default_gateway" if default else "new_next_hop" if changing else "next_hop"
+            new = str(IPv4Address(str(parameters[key])))
+        if changing:
+            old = str(IPv4Address(str(parameters["old_next_hop"])))
+    except (ValueError, KeyError, TypeError, IndexError):
+        return fail("Missing or invalid IPv4 route parameters or router evidence.")
 
-    raw = _raw_text(state)
-    for line in raw.splitlines():
-        lower = line.lower()
-        if "0.0.0.0/0" not in lower and "default" not in lower:
-            continue
-        if "next-hop" in lower or " via " in lower or "0.0.0.0/0" in lower:
-            hops.update(_extract_ipv4_values(lower))
-    return {hop for hop in hops if hop != "0.0.0.0"}
+    if precheck:
+        if adding and configured:
+            return fail(f"A static route for {dest} is already configured.")
+        if not adding and not configured:
+            return fail(f"No configured static route for {dest} was found.")
+        if changing and old not in hops:
+            return fail(f"{old} is not a configured next hop for {dest}.")
+        if changing and new in hops:
+            return fail(f"{dest} already uses {new}.")
+        return {"passed": True, "message": f"Static route pre-check passed for {dest}."}
+
+    if not adding and not changing:
+        if configured:
+            return fail(f"The static route for {dest} is still configured.")
+        message = f"Confirmed removal of the static configuration for {dest}."
+        if selected:
+            message += f" A route remains active via {', '.join(sorted(selected))}."
+        return {"passed": True, "message": message,
+                "details": {"checked_values": [dest], "matched_values": [], "expected_post_state": "static configuration absent"}}
+    if changing and (old in hops or old in selected):
+        return fail(f"The previous next hop {old} is still present for {dest}.")
+    if new not in hops or new not in selected:
+        return fail(f"Could not confirm {dest} via {new} in both configuration and selected routes.")
+    return {"passed": True, "message": f"Verified {dest} via {new}.",
+            "details": {"checked_values": [dest, new], "matched_values": [dest, new],
+                        "expected_post_state": "configured and selected"}}
 
 
-def _extract_ipv4_values(text: str) -> set[str]:
-    import re
+def wan_removal_commands(parameters):
+    return ["configure",
+            f"delete interfaces ethernet {parameters['wan_interface']} address '{parameters['wan_ip_cidr']}'",
+            f"delete protocols static route 0.0.0.0/0 next-hop '{parameters['isp_gateway']}'",
+            "commit", "save", "exit"]
 
-    return set(re.findall(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", text))
+
+def check_wan(state, parameters, intent, *, precheck, endpoint=None):
+    def fail(message):
+        return {"passed": False, "message": message}
+
+    removing = intent == WAN_REMOVE
+    outputs = state.get("raw_command_outputs") or {}
+    try:
+        name = parameters["wan_interface"]
+        address = IPv4Interface(parameters["wan_ip_cidr"])
+        network = address.network
+        if not re.fullmatch(r"eth[0-9]+", name) or str(address) != parameters["wan_ip_cidr"]:
+            return fail("Provide a physical Ethernet interface and IPv4 address with prefix length.")
+        rows = _interface_addresses(outputs["show interfaces"])
+        if name not in rows:
+            return fail(f"Could not confirm physical interface {name}.")
+        configured, hops, selected = _route_evidence(
+            outputs, "0.0.0.0/0", name if not precheck and not removing else None
+        )
+        addresses = set()
+        for line in outputs[ETHERNET_QUERY].splitlines():
+            parts = shlex.split(line)
+            if not parts:
+                continue
+            if parts[:3] != ["set", "interfaces", "ethernet"]:
+                raise ValueError
+            if parts[3:5] == [name, "address"]:
+                addresses.add(parts[5])
+        gateway = parameters.get("isp_gateway") or parameters.get("default_gateway")
+        if removing and precheck and not gateway:
+            candidates = [hop for hop in hops if IPv4Address(hop) in network]
+            if len(candidates) != 1:
+                return fail(f"Specify one configured default gateway on {network}.")
+            gateway = candidates[0]
+        hop = IPv4Address(gateway)
+        if str(hop) != gateway or hop not in network or hop == address.ip or (
+            network.prefixlen < 31 and {hop, address.ip} & {network.network_address, network.broadcast_address}
+        ):
+            return fail(f"Provide distinct usable WAN and gateway addresses on {network}.")
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return fail("Invalid WAN parameters or missing interface and routing evidence.")
+
+    saved, active = str(address) in addresses, address in rows[name]
+    if removing:
+        if precheck:
+            if endpoint and endpoint[2] == str(address.ip):
+                return fail("Cannot remove the active SSH management address.")
+            if not saved or not active or gateway not in hops:
+                return fail(f"Cannot confirm {address} on {name} and static default gateway {gateway}.")
+        elif saved or active or gateway in hops or gateway in selected:
+            return fail(f"WAN address {address} or default gateway {gateway} is still present.")
+    else:
+        if precheck:
+            if rows[name] or any(':' not in item and item != 'dhcpv6' for item in addresses):
+                return fail(f"{name} already has IPv4 addressing or DHCP configured.")
+            if configured or selected:
+                return fail("A static default route already exists.")
+            if any(network.overlaps(ip.network) for values in rows.values() for ip in values):
+                return fail(f"{network} overlaps an existing interface subnet.")
+        elif not (saved and active and gateway in hops and gateway in selected):
+            return fail(f"Could not confirm {address} on {name} and a selected static default route via {gateway}.")
+        if parameters.get("dns_servers") not in (None, []):
+            dns = check_dns(state, parameters, "set_dns_servers", precheck=precheck)
+            if not dns["passed"]:
+                return dns
+
+    expected = "present" if removing == precheck else "absent"
+    values = [name, str(address), gateway]
+    if not removing:
+        values.extend(parameters.get("dns_servers") or [])
+    return {"passed": True, "message": f"WAN check passed for {name}: {address} and default gateway {gateway}.",
+            "details": {"isp_gateway": gateway, "checked_values": values,
+                        "matched_values": values if expected == "present" else [name],
+                        "expected_pre_state" if precheck else "expected_post_state": expected}}

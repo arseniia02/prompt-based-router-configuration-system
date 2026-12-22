@@ -1,12 +1,9 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .api import ai_routes, audit_routes, auth_routes, configuration_routes, dashboard_routes, routers_routes, users_routes
-from .config import print_safe_environment_debug
+from .api import ai_routes, audit_routes, auth_routes, configuration_routes, dashboard_routes, requests_routes, routers_routes, users_routes
 
 app = FastAPI(title="Router Automation Backend")
-
-print_safe_environment_debug()
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,6 +13,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(requests_routes.router, prefix="/api")
 app.include_router(auth_routes.router, prefix="/api")
 app.include_router(users_routes.router, prefix="/api")
 app.include_router(routers_routes.router, prefix="/api")

@@ -2,22 +2,26 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api";
 
 export async function apiRequest(path, options = {}, fallback = null) {
   try {
+    const token = sessionStorage.getItem("access_token");
     const response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
       headers: {
         "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(options.headers || {})
-      },
-      ...options
+      }
     });
 
     if (!response.ok) {
+      if (response.status === 401 && token) {
+        sessionStorage.removeItem("access_token");
+        window.dispatchEvent(new Event("session-expired"));
+      }
       let message = "Backend returned an error.";
       try {
         const errorData = await response.json();
-        message = errorData.detail || errorData.message || message;
-      } catch {
-        message = await response.text() || message;
-      }
+        message = Array.isArray(errorData.detail) ? errorData.detail.map((item) => item.msg).join("; ") : errorData.detail || errorData.message || message;
+      } catch { /* Response was not JSON. */ }
       return {
         error: true,
         status: response.status,
@@ -41,4 +45,8 @@ export async function apiRequest(path, options = {}, fallback = null) {
 
 export function isApiError(result) {
   return Boolean(result?.error);
+}
+
+export function normalizeApiResult(result, errorDefaults = {}) {
+  return isApiError(result) ? { ...errorDefaults, error: result.message } : result;
 }

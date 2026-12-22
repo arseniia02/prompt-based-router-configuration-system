@@ -2,7 +2,9 @@ RISK_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
 def calculate_risk(policy, validation_errors: list[str]) -> dict:
-    base = (getattr(policy, "risk_base_level", None) or "low").lower()
+    base = (getattr(policy, "risk_base_level", None) or "").lower()
+    if base not in RISK_ORDER:
+        base = "critical"
     level = base
     if validation_errors and RISK_ORDER.get(base, 1) < RISK_ORDER["high"]:
         level = "high"

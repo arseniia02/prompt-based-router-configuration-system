@@ -9,6 +9,7 @@ class AuditLog(Base):
     audit_log_id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.user_id"))
     router_id = Column(UUID(as_uuid=True), ForeignKey("router_connections.router_id"))
+    request_id = Column(UUID(as_uuid=True), ForeignKey("configuration_requests.request_id"))
     event_type = Column(String(100), nullable=False)
     event_category = Column(String(100))
     event_status = Column(String(50))

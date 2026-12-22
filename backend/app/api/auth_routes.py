@@ -1,13 +1,67 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from datetime import datetime, timedelta, timezone
+from secrets import token_urlsafe
 
 from ..database import get_db
 from ..schemas.auth_schema import InitialAdminCreate, LoginRequest
 from ..services.auth_service import admin_exists, authenticate_user, create_initial_admin, serialize_auth_user
 from ..services.audit_service import create_audit_log
+from ..models.workflow import UserSession
+from ..models.user import User
+from ..utils.security import hash_password, verify_password
+from pydantic import BaseModel, EmailStr, Field
+from .dependencies import current_session, current_user, digest_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+class ProfileUpdate(BaseModel):
+    full_name: str = Field(max_length=255)
+    username: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+
+
+class PasswordUpdate(BaseModel):
+    current_password: str = Field(max_length=1024)
+    new_password: str = Field(min_length=8, max_length=1024)
+
+
+@router.patch("/me")
+def update_profile(data: ProfileUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    username = data.username.strip()
+    if not username:
+        raise HTTPException(422, "Username is required.")
+    if db.query(User).filter(User.user_id != user.user_id,
+                             (User.username.in_((username, data.email))) | (User.email.in_((username, data.email)))).first():
+        raise HTTPException(409, "That username or email is already in use.")
+    user.full_name = data.full_name.strip() or None
+    user.username = username
+    user.email = data.email
+    create_audit_log(db, event_type="profile_updated", event_category="user_management", event_status="success",
+                     event_summary="User updated personal information.", user_id=user.user_id, commit=False)
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(409, "Could not save this username or email.") from exc
+    return serialize_auth_user(user)
+
+
+@router.post("/me/password", status_code=204)
+def change_password(data: PasswordUpdate, session: UserSession = Depends(current_session),
+                    user: User = Depends(current_user), db: Session = Depends(get_db)):
+    user = db.query(User).filter_by(user_id=user.user_id).populate_existing().with_for_update().one()
+    if not verify_password(data.current_password, user.password_hash):
+        create_audit_log(db, event_type="password_change", event_category="user_management", event_status="failed",
+                         event_summary="Current password confirmation failed.", user_id=user.user_id)
+        raise HTTPException(403, "Current password is incorrect.")
+    user.password_hash = hash_password(data.new_password)
+    db.query(UserSession).filter(UserSession.user_id == user.user_id, UserSession.token_digest != session.token_digest).delete()
+    create_audit_log(db, event_type="password_change", event_category="user_management", event_status="success",
+                     event_summary="User changed their password.", user_id=user.user_id, commit=False)
+    db.commit()
 
 
 @router.get("/initial-admin-exists")
@@ -47,7 +101,11 @@ def login(payload: dict, db: Session = Depends(get_db)):
         user_id=user.user_id,
         event_details={"username": user.username},
     )
-    return {"user": serialize_auth_user(user)}
+    token = token_urlsafe(32)
+    db.add(UserSession(token_digest=digest_token(token), user_id=user.user_id,
+                       expires_at=datetime.now(timezone.utc) + timedelta(hours=8)))
+    db.commit()
+    return {"user": serialize_auth_user(user), "access_token": token}
 
 
 @router.post("/initial-admin")
@@ -77,5 +135,11 @@ def initial_admin(payload: dict, db: Session = Depends(get_db)):
 
 
 @router.get("/me")
-def current_user_placeholder():
-    raise HTTPException(status_code=501, detail="Session endpoint will be implemented with JWT/session storage.")
+def me(user: User = Depends(current_user)):
+    return serialize_auth_user(user)
+
+
+@router.post("/logout", status_code=204)
+def logout(session: UserSession = Depends(current_session), db: Session = Depends(get_db)):
+    db.delete(session)
+    db.commit()

@@ -4,8 +4,10 @@ import { authorizeDeployment, generateConfiguration, getConfigurationDomains } f
 import { getAiProviders } from "../../services/aiApi.js";
 import { DeploymentAuthorizationModal } from "../../components/modals/DeploymentAuthorizationModal.jsx";
 import { displayValue } from "../../utils/formatters.js";
+import { getRequest, listRequests, requestAction } from "../../services/requestsApi.js";
+import { ApprovalRequestModal, requestLabel, statusLabel } from "../RequestViews.jsx";
 
-export function ChatWorkspacePage({ user }) {
+export function ChatWorkspacePage({ deploymentRequestId, onDeploymentRequestOpened }) {
   const [routers, setRouters] = useState([]);
   const [selectedRouterId, setSelectedRouterId] = useState("");
   const [domains, setDomains] = useState([]);
@@ -19,8 +21,13 @@ export function ChatWorkspacePage({ user }) {
   const [aiProvider, setAiProvider] = useState("openai");
   const [aiModel, setAiModel] = useState("gpt-5.4-mini");
   const [isRefining, setIsRefining] = useState(false);
+  const [approvalRequest, setApprovalRequest] = useState(null);
+  const [readyRequests, setReadyRequests] = useState([]);
+  const [pendingRequestId, setPendingRequestId] = useState("");
+  const [workflowBusy, setWorkflowBusy] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     async function loadContext() {
       setLoadingContext(true);
       const [activeResult, routersResult, domainsResult, providersResult] = await Promise.all([
@@ -29,6 +36,7 @@ export function ChatWorkspacePage({ user }) {
         getConfigurationDomains(),
         getAiProviders()
       ]);
+      if (cancelled) return;
 
       const routerList = Array.isArray(routersResult) ? routersResult : [];
       setRouters(routerList);
@@ -44,6 +52,10 @@ export function ChatWorkspacePage({ user }) {
     }
 
     loadContext();
+    listRequests({ ready: true }).then((result) => {
+      if (!cancelled && Array.isArray(result)) setReadyRequests(result);
+    });
+    return () => { cancelled = true; };
   }, []);
 
   const selectedRouter = useMemo(
@@ -68,6 +80,8 @@ export function ChatWorkspacePage({ user }) {
       && !activeValidationFailed
       && !activeApprovalCompleted
       && !isDeploying
+      && !workflowBusy
+      && !["blocked", "pending", "cancelled"].includes(activeGeneration.request_status)
   );
 
   async function submitRequest(event) {
@@ -76,11 +90,6 @@ export function ChatWorkspacePage({ user }) {
     setNotice("");
 
     if (!textToSend) {
-      return;
-    }
-
-    if (!selectedRouter) {
-      setNotice("Select an active router before generating configuration.");
       return;
     }
 
@@ -123,7 +132,7 @@ export function ChatWorkspacePage({ user }) {
     setRequestText("");
 
     const result = await generateConfiguration({
-      router_id: selectedRouter.router_id,
+      router_id: selectedRouter?.router_id,
       configuration_domain: selectedDomain || undefined,
       request_text: nextMessages[0],
       refinement_messages: nextMessages.slice(1),
@@ -132,15 +141,17 @@ export function ChatWorkspacePage({ user }) {
       ai_model: aiModel || undefined
     });
 
-    if (result?.error) {
-      updateChatItem(targetId, { status: "idle" });
-      setNotice(result.error || "Cannot generate configuration because backend returned an error.");
-      return;
-    }
-
-    if (!result) {
-      updateChatItem(targetId, { status: "idle" });
-      setNotice("No configuration result was returned by backend.");
+    if (!result || result.error) {
+      updateChatItem(targetId, {
+        status: "idle",
+        generationResult: {
+          operation_type: "app_help",
+          request_type: "error",
+          explanation: result?.error || "No response was received. Please try again.",
+          requires_authorization: false
+        }
+      });
+      setIsRefining(false);
       return;
     }
 
@@ -159,12 +170,13 @@ export function ChatWorkspacePage({ user }) {
     setNotice("");
     setAuthorizationOpen(false);
     setActiveItemId(item.id);
-    updateChatItem(item.id, { status: "deploying", authorizationMessage: "" });
+    setWorkflowBusy(true);
 
     const result = await authorizeDeployment({
       ...payload,
       generation_id: generation.generation_id
     });
+    setWorkflowBusy(false);
 
     if (result?.error) {
       updateChatItem(item.id, {
@@ -174,8 +186,90 @@ export function ChatWorkspacePage({ user }) {
       setNotice(result.error || "Deployment authorization failed.");
       return;
     }
-    updateChatItem(item.id, { deploymentResult: result, status: "idle", authorizationMessage: "" });
+    const status = result.authorization_status;
+    updateChatItem(item.id, { generationResult: { ...generation, request_status: status }, freshAuthorization: true });
+    if (status === "requires_approval") {
+      setApprovalRequest({
+        itemId: item.id,
+        request_id: generation.generation_id,
+        original_request: item.messages.join("\n"),
+        router_code: routers.find((row) => row.router_id === generation.router_id)?.router_code || generation.router_code,
+        generated_commands: generation.generated_commands,
+        explanation: generation.configuration_explanation,
+        risk_level: generation.risk_base_level
+      });
+    }
   }
+
+  async function sendAuthorized() {
+    const { id, generationResult } = activeItem;
+    const deletion = generationResult.generated_commands?.[1] || "";
+    const network = deletion.match(/^delete service dhcp-server shared-network-name (\S+)$/);
+    if (deletion === "delete service dhcp-server" &&
+        !window.confirm("The last DHCP subnet will be removed. Remove the entire IPv4 DHCP service on this router?")) return;
+    if (network && !window.confirm(`Remove the entire DHCP shared network ${network[1]} and its last subnet?`)) return;
+    setNotice("");
+    updateChatItem(id, { status: "deploying" });
+    const result = await requestAction(generationResult.generation_id, "send");
+    if (result?.error) {
+      setNotice(result.message);
+      updateChatItem(id, { status: "idle", freshAuthorization: false });
+    } else {
+      setReadyRequests((rows) => rows.filter((row) => row.request_id !== generationResult.generation_id));
+      updateChatItem(id, { deploymentResult: result, status: "idle", freshAuthorization: false });
+    }
+  }
+
+  useEffect(() => {
+    if (!deploymentRequestId || loadingContext) return;
+    setPendingRequestId(deploymentRequestId);
+    onDeploymentRequestOpened();
+  }, [deploymentRequestId, loadingContext, onDeploymentRequestOpened]);
+
+  useEffect(() => {
+    if (!pendingRequestId || loadingContext) return;
+    let cancelled = false;
+    getRequest(pendingRequestId).then((row) => {
+      if (cancelled) return;
+      setPendingRequestId("");
+      resumeRequest(pendingRequestId, row);
+    });
+    return () => { cancelled = true; };
+
+    function resumeRequest(id, row) {
+      if (!row || row.error || row.sending_status !== "not_sent" || !["approved", "not_required"].includes(row.approval_status)) {
+        setNotice(row?.message || "This request is no longer ready for deployment.");
+        return;
+      }
+      const domain = row.operation_type === "current_state" ? null : row.configuration_domain;
+      if (!routers.some((router) => router.router_id === row.router_id) ||
+          (domain && !domains.some((option) => option.value === domain))) {
+        setNotice("The saved router or configuration domain is unavailable. Check My Requests and try again.");
+        return;
+      }
+      setNotice("");
+      setIsRefining(false);
+      setAuthorizationOpen(false);
+      setChatItems((items) => {
+        if (items.some((item) => item.id === id)) return items;
+        return [...items, { id, messages: [row.original_request], status: "idle",
+          generationResult: { generation_id: id, router_id: row.router_id, router_code: row.router_code, risk_base_level: row.risk_level,
+            operation_type: row.operation_type === "current_state" ? "current_state_pending_authorization" : undefined,
+            request_status: row.approval_status, generated_commands: row.generated_commands,
+            configuration_explanation: row.explanation,
+            validation_result: row.validation_result,
+            validation_explanation: row.validation_explanation || "The validation explanation was not saved with this request.",
+            risk_explanation: row.risk_explanation || "The risk explanation was not saved with this request.",
+            precheck_explanation: row.operation_type === "current_state"
+              ? "Authorize this request to collect current router state."
+              : row.precheck_explanation || "The pre-generation check explanation was not saved with this request.",
+            requires_authorization: true } }];
+      });
+      setSelectedRouterId(row.router_id);
+      if (domain) setSelectedDomain(domain);
+      setActiveItemId(id);
+    }
+  }, [pendingRequestId, loadingContext, routers, domains]);
 
   function cancelAuthorization() {
     setAuthorizationOpen(false);
@@ -191,6 +285,7 @@ export function ChatWorkspacePage({ user }) {
   }
 
   function clearSession() {
+    setPendingRequestId("");
     setRequestText("");
     setChatItems([]);
     setActiveItemId("");
@@ -204,7 +299,15 @@ export function ChatWorkspacePage({ user }) {
       <section className="workspace-thread">
         <header className="workspace-header">
           <h1 className="page-title">Chat Workspace</h1>
-          <p className="page-note">Generated configuration, validation, risk analysis, deployment results, and state snapshots appear here after backend processing.</p>
+          <p className="page-note">Generated configuration, validation, risk analysis, deployment results, and state snapshots appear here after processing.</p>
+          {readyRequests.length > 0 && <label className="field mt-3 max-w-sm"><span>Requests ready to authorize and send</span>
+            <select disabled={loadingContext || isDeploying || workflowBusy || isGenerating}
+              value={pendingRequestId || (readyRequests.some((row) => row.request_id === activeItemId) ? activeItemId : "")}
+              onChange={(e) => setPendingRequestId(e.target.value)}>
+              <option value="" disabled>Choose a request</option>
+              {readyRequests.map((row) => <option value={row.request_id} key={row.request_id}>{requestLabel(row.request_id)} · {row.router_code}</option>)}
+            </select>
+          </label>}
         </header>
 
         <div className="thread-scroll">
@@ -225,14 +328,22 @@ export function ChatWorkspacePage({ user }) {
         </div>
 
         <form className="compose-bar" onSubmit={submitRequest}>
-          {activeGeneration && activeGeneration.requires_authorization !== false && (
+          {pendingRequestId && <span role="status">Loading saved request...</span>}
+          {!pendingRequestId && activeGeneration && activeGeneration.requires_authorization !== false && (
             <div className="compose-actions">
-              <button className="btn btn-primary" type="button" disabled={!canApproveActiveGeneration} onClick={() => setAuthorizationOpen(true)}>
-                {activeGeneration.operation_type === "current_state_pending_authorization" ? "Authorize" : "Approve"}
-              </button>
+              {!activeItem.freshAuthorization && canApproveActiveGeneration &&
+                <button className="btn btn-primary" type="button" onClick={() => setAuthorizationOpen(true)}>
+                  {activeGeneration.request_status === "approved" ? "Confirm Password" : "Authorize"}
+                </button>}
+              {activeItem.freshAuthorization && ["approved", "not_required"].includes(activeGeneration.request_status) && !activeDeployment &&
+                <button className="btn btn-primary" type="button" disabled={isDeploying || workflowBusy} onClick={sendAuthorized}>
+                  {activeGeneration.operation_type === "current_state_pending_authorization" ? "Show Router State" : "Send Configuration"}
+                </button>}
               <button className="btn" type="button" disabled={isDeploying || isGenerating} onClick={() => setIsRefining(true)}>Refine Prompt</button>
               <button className="btn btn-danger" type="button" disabled={isDeploying} onClick={clearSession}>Cancel</button>
               {activeValidationFailed && <span className="compose-warning">Validation failed. Resolve the reported conflict before approval.</span>}
+              {activeGeneration.request_status === "blocked" && !activeValidationFailed && <span className="compose-warning">Critical or unassessed risk: sending is blocked.</span>}
+              {activeGeneration.request_status === "pending" && <span className="compose-warning">Pending administrator review.</span>}
               {activeApprovalCompleted && <span className="compose-warning">Approval completed for this request.</span>}
             </div>
           )}
@@ -252,10 +363,10 @@ export function ChatWorkspacePage({ user }) {
             <input
               value={requestText}
               onChange={(event) => setRequestText(event.target.value)}
-              placeholder={isRefining ? "Write refinement for the selected request..." : "Describe a configuration change or ask to show current router state..."}
+              placeholder={isRefining ? "Write refinement for the selected request..." : "Ask a networking question, request an example or describe a change..."}
               aria-label="Router configuration request"
             />
-            <button className="send-button" type="submit" disabled={!requestText.trim() || loadingContext || isGenerating || isDeploying} title="Send request" aria-label="Send request">
+            <button className="send-button" type="submit" disabled={!requestText.trim() || loadingContext || pendingRequestId !== "" || isGenerating || isDeploying} title="Send request" aria-label="Send request">
               {isGenerating ? "Generating" : "Send"}
             </button>
           </div>
@@ -295,7 +406,9 @@ export function ChatWorkspacePage({ user }) {
           {displayValue(activeGeneration?.validation_result, "Not calculated")}
         </ContextRow>
         <ContextRow label="Authorization" danger>
-          {isDeploying ? "Authorizing" : activeDeployment ? "Authorized" : activeGeneration?.requires_authorization === false ? "Not required" : activeGeneration ? "Awaiting approval" : "Not started"}
+          {workflowBusy ? "Authorizing" : activeDeployment || activeItem?.freshAuthorization && activeGeneration?.request_status === "not_required" ? "Authorized"
+            : ["pending", "approved", "cancelled", "blocked", "requires_approval"].includes(activeGeneration?.request_status)
+              ? statusLabel(activeGeneration.request_status) : activeGeneration ? "Awaiting authorization" : "Not started"}
         </ContextRow>
         <ContextRow label="Sending Result">
           {isDeploying ? "Sending" : displayValue(activeDeployment?.deployment_status, "Not sent")}
@@ -309,11 +422,15 @@ export function ChatWorkspacePage({ user }) {
         <DeploymentAuthorizationModal
           riskLevel={activeGeneration?.risk_base_level}
           authorizationType={activeGeneration?.operation_type === "current_state_pending_authorization" ? "state" : "deployment"}
-          mfaEnabled={Boolean(user?.mfa_enabled)}
           onCancel={cancelAuthorization}
           onAuthorize={authorize}
         />
       )}
+      {approvalRequest && <ApprovalRequestModal row={approvalRequest} onClose={() => setApprovalRequest(null)}
+        onSubmitted={() => {
+          updateChatItem(approvalRequest.itemId, { generationResult: { ...activeGeneration, request_status: "pending" }, freshAuthorization: false });
+          setApprovalRequest(null);
+        }} />}
     </div>
   );
 }
@@ -350,7 +467,7 @@ function ChatTurn({ item, onSelect, isActive }) {
         <MessageBubble label="Assistant">
           <div className="generation-status">
             <span className="generation-dot" aria-hidden="true" />
-            <span>Processing request, collecting state, validating policy, and preparing output...</span>
+            <span>Processing your message...</span>
           </div>
         </MessageBubble>
       )}
@@ -411,7 +528,7 @@ function assistantContextEntry(result) {
   return {
     role: "assistant",
     text: result.explanation || result.configuration_explanation || result.selected_policy || "",
-    operation_type: result.operation_type || "configuration_generation",
+    operation_type: result.request_type || result.operation_type || "configuration_generation",
     intent_type: result.intent_type || "",
     selected_policy: result.selected_policy || ""
   };
@@ -515,13 +632,19 @@ function DeploymentOutput({ result }) {
     <section className="risk-panel">
       <strong>{isCurrentState ? "Authorized Current Router State" : "Post-Deployment Result"}</strong>
       <ul>
+        {result.deployment_status === "unverified" && (
+          <li role="alert"><strong>Change not confirmed. Check the router before retrying.</strong></li>
+        )}
         {!isCurrentState && <li><span>Deployment:</span> {displayValue(result.deployment_status)}</li>}
         {!isCurrentState && <li><span>Verification:</span> {displayValue(result.verification_status)}</li>}
         <li><span>Checked Sections:</span> {displayValue((result.checked_state_sections || []).join(", "))}</li>
-        <li><span>Summary:</span> {displayValue(result.verification_summary)}</li>
+        <li className="whitespace-pre-line"><span>Summary:</span> {displayValue(result.verification_summary)}</li>
       </ul>
       {result.final_explanation && (
         <p className="mt-3 whitespace-pre-line">{result.final_explanation}</p>
+      )}
+      {isCurrentState && result.precheck_ai_extraction_notes && (
+        <p>AI extraction: {result.precheck_ai_extraction_notes}</p>
       )}
       <PostStateEvidence evidence={result.post_state_evidence} />
       <VerificationDetails result={result} />
@@ -591,7 +714,7 @@ function PostStateEvidence({ evidence }) {
   }
   const expected = arrayDisplay(evidence.expected_values);
   const matched = arrayDisplay(evidence.matched_values);
-  const hasEvidence = expected || matched || evidence.state_summary || evidence.router_status;
+  const hasEvidence = expected || matched || evidence.state_summary || evidence.router_status || evidence.ai_extraction_status;
   if (!hasEvidence) {
     return null;
   }
@@ -602,7 +725,9 @@ function PostStateEvidence({ evidence }) {
         {expected && <li><span>Expected:</span> {expected}</li>}
         {matched && <li><span>Found:</span> {matched}</li>}
         {evidence.expected_post_state && <li><span>Expected State:</span> {displayValue(evidence.expected_post_state)}</li>}
-        {evidence.ai_extraction_status && <li><span>AI Extraction:</span> {displayValue(evidence.ai_extraction_status)}</li>}
+        {evidence.ai_extraction_status && <li><span>AI Extraction:</span> {evidence.ai_extraction_status === "not_available"
+          ? evidence.ai_extraction_notes || "Unavailable"
+          : displayValue(evidence.ai_extraction_status)}</li>}
         {evidence.state_summary && <li><span>State Summary:</span> {displayValue(evidence.state_summary)}</li>}
         {evidence.router_status && <li><span>Collection:</span> {displayValue(evidence.router_status)}</li>}
       </ul>

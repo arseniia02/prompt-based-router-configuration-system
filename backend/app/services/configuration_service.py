@@ -5,12 +5,14 @@ from sqlalchemy.orm import Session
 
 from ..models.router_connection import RouterConnection
 from ..models.network_policy import NetworkPolicy
-from .ai_service import enhance_app_help_response_with_ai, enhance_generation_sections_with_ai, extract_intent_with_ai
+from ..schemas.configuration_schema import ClassifiedMessage, RequestType
+from .ai_service import enhance_generation_sections_with_ai, extract_intent_with_ai
 from .deployment_service import deploy_configuration_to_router
 from .policy_service import find_policy
 from .risk_service import calculate_risk
 from .router_state_service import (
     collect_and_store_state,
+    state_available,
     state_to_dict,
     user_visible_command_details_for_codes,
     user_visible_command_outputs,
@@ -20,48 +22,139 @@ from .template_service import get_template_by_code, render_template_commands
 from .validation_service import summarize_validation, validate_intent_parameters, validate_rendered_commands
 from .verification_service import find_verification_requirement
 from .handler_registry import run_pre_generation_handler
+from .checks.dhcp_checks import DHCP_DELETIONS, dhcp_removal_plan
+from .checks.interface_checks import INTERFACE_INTENTS, WAN_DHCP_INTENTS
+from .checks.route_checks import ROUTE_INTENTS, WAN_INTENTS, WAN_REMOVE, wan_removal_commands
+from .checks.nat_checks import NAT_INTENTS
+from .checks.dns_checks import DNS_INTENTS
+from .checks.vlan_checks import gateway_delete_command, unsafe_vlan_removal
 from .audit_service import create_audit_log
 
 
-PENDING_GENERATIONS: dict[str, dict] = {}
+
+
+def _domain_mismatch(selected: str, required: str) -> str:
+    target = required.replace("_", " ").title()
+    return (f"No supported configuration operation matches this request under the active policies in {selected}. "
+            f"Select {target} in Configuration Domain and submit the request again.")
+
+
+class RouterEndpointChanged(ValueError):
+    pass
+
+
+def router_endpoint(router):
+    return {"management_ip": str(router.management_ip), "ssh_port": router.ssh_port}
+
+
+def check_router_endpoint(router, snapshot):
+    if (snapshot.get("router_id") != str(router.router_id)
+            or snapshot.get("endpoint") != router_endpoint(router)):
+        raise RouterEndpointChanged("The router endpoint changed or was not saved. Generate a new request.")
 
 
 def process_configuration_request(db: Session, request_data) -> dict:
+    refinements = getattr(request_data, "refinement_messages", []) or []
+    latest = refinements[-1] if refinements else request_data.request_text
+    context = _compact_conversation_context(getattr(request_data, "conversation_context", []))
+    if refinements:
+        context.append({"role": "user", "text": "\n".join([request_data.request_text, *refinements[:-1]])})
+    extraction_text = "\n".join([request_data.request_text, *refinements])
+    selected_domain = _normalize_value(request_data.configuration_domain)
+    policy_catalog = _active_policy_catalog(db)
+    domain_hints = {}
+    if selected_domain:
+        for policy in policy_catalog:
+            domain = policy["configuration_domain"]
+            if domain != selected_domain:
+                domain_hints.setdefault(domain, []).append(policy["intent_type"])
+        policy_catalog = [policy for policy in policy_catalog if policy["configuration_domain"] == selected_domain]
+    ai_intent = extract_intent_with_ai(
+        latest,
+        conversation_context=context,
+        domain_hints=domain_hints,
+        provider=request_data.ai_provider,
+        model=request_data.ai_model,
+        selected_domain=selected_domain,
+        policy_catalog=policy_catalog,
+    )
+    if isinstance(ai_intent, dict) and ai_intent.get("error"):
+        raise ValueError("The AI service could not process this message. Please try again.")
+    # A direct action can only short-circuit to a diagnostic, never authorize work.
+    direct = re.match(
+        r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+        r"(add|create|configure|set up|set|update|change|enable|disable|remove|delete)\s+"
+        r"(?:(?:a|an|the)\s+)?(vlan|static route|default route|interface|firewall rule|nat|dhcp|dns|ssh)\b",
+        latest, re.I,
+    )
+    if re.search(r"\b(example|explain|hypothetical|meaning|tutorial|sample)\b", latest, re.I):
+        direct = None
+    if isinstance(ai_intent, dict):
+        if ai_intent.get("request_type") == RequestType.EXAMPLE_REQUEST:
+            # Require evidence from this turn before displaying suggested configuration prompts.
+            quote = ai_intent.get("sample_request_quote")
+            if not isinstance(quote, str) or not quote.strip() or quote.strip().casefold() not in latest.casefold():
+                return _reply(RequestType.APPLICATION_HELP,
+                              "I can explain networking concepts, inspect router state with authorization, "
+                              "and help you review proposed changes, risks and verification results. "
+                              "Which part would you like to explore?")
+        if ai_intent.get("request_type") in ("network_question", "application_help", "out_of_scope", "clarification"):
+            # Informational replies cannot carry executable parameters or policy examples.
+            ai_intent = {key: ai_intent.get(key) for key in ("request_type", "answer")}
+        if ai_intent.get("examples") is None:
+            ai_intent["examples"] = []
+        if ai_intent.get("parameters") is None:
+            ai_intent["parameters"] = {}
+    domain_label = (selected_domain or "selected domain").replace("_", " ").title()
+    unsupported = f"No active policy in {domain_label} matches this configuration request. Check the configuration domain or choose a supported operation."
+    if direct and selected_domain:
+        action, target = (part.lower() for part in direct.groups())
+        hint = {"vlan": "create_vlan_subinterface", "static route": "add_static_route"}.get(target)
+        if hint and action in {"create", "add", "set up"} and not any(p["intent_type"] == hint for p in policy_catalog):
+            for domain, intents in domain_hints.items():
+                if hint in intents:
+                    raise ValueError(_domain_mismatch(domain_label, domain))
+    try:
+        message = ClassifiedMessage.model_validate(ai_intent)
+    except ValueError as exc:
+        if direct:
+            raise ValueError("I recognized a configuration request but could not identify its policy. Check the selected domain and try again.") from exc
+        raise ValueError("The assistant could not classify the message. Please rephrase it.") from exc
+    kind = message.request_type
+    if kind == RequestType.CONFIGURATION_REQUEST or direct:
+        if message.intent_type in domain_hints.get(message.configuration_domain, []):
+            raise ValueError(_domain_mismatch(domain_label, message.configuration_domain))
+        if kind == RequestType.CONFIGURATION_REQUEST and not message.intent_type:
+            raise ValueError(unsupported if selected_domain else "No active network policy matches this configuration request.")
+        if direct and kind == RequestType.OUT_OF_SCOPE:
+            raise ValueError(unsupported)
+    if kind not in (RequestType.CONFIGURATION_REQUEST, RequestType.CURRENT_STATE):
+        answer = (message.answer or "").strip()
+        if kind == RequestType.EXAMPLE_REQUEST:
+            allowed = {policy["intent_type"] for policy in policy_catalog
+                       if not re.search(r"\b(?:drop|deny|reject)\b",
+                                        (policy["intent_type"] + " " + policy.get("policy_name", "")).replace("_", " "), re.I)}
+            examples = [item["text"].strip() for item in message.examples
+                        if item.get("intent_type") in allowed and item.get("text", "").strip()]
+            if not examples:
+                return _reply(kind, "I couldn't match an example to an active policy in this category. Try another category or operation.")
+            answer = "\n\n".join(filter(None, [answer, *examples]))
+        return _reply(kind, answer or "Could you clarify what you would like to know?")
+    if not request_data.router_id:
+        return _reply(RequestType.CLARIFICATION, "Select a router before requesting a change or inspecting its state.")
     router = db.get(RouterConnection, UUID(request_data.router_id))
     if not router:
         raise ValueError("Router not found.")
-    refinement_messages = getattr(request_data, "refinement_messages", []) or []
-    conversation_context = getattr(request_data, "conversation_context", []) or []
-    extraction_text = _build_request_context(request_data.request_text, refinement_messages)
-    if _is_app_help_request(extraction_text):
-        return prepare_app_help_response(
-            request_data.ai_provider,
-            request_data.ai_model,
-            user_question=request_data.request_text,
-            conversation_context=conversation_context,
-        )
-    if _is_general_assistant_question(request_data.request_text, conversation_context):
-        return prepare_app_help_response(
-            request_data.ai_provider,
-            request_data.ai_model,
-            user_question=request_data.request_text,
-            conversation_context=conversation_context,
-        )
-    if _is_current_state_request(extraction_text):
+    if kind == RequestType.CURRENT_STATE:
         return prepare_current_router_state_request(router, request_data.ai_provider, request_data.ai_model)
-    policy_catalog = _active_policy_catalog(db)
-    ai_intent = extract_intent_with_ai(
-        extraction_text,
-        provider=request_data.ai_provider,
-        model=request_data.ai_model,
-        selected_domain=request_data.configuration_domain,
-        policy_catalog=policy_catalog,
-    )
-    if ai_intent.get("error"):
-        raise ValueError("AI intent extraction failed: " + ai_intent.get("error"))
 
-    ai_intent = _normalize_extracted_intent(ai_intent, extraction_text, request_data.configuration_domain, policy_catalog)
+    ai_intent = _normalize_extracted_intent(message.model_dump(), extraction_text, selected_domain, policy_catalog)
+    warning = unsafe_vlan_removal(ai_intent["intent_type"])
+    if warning:
+        return _reply(RequestType.CLARIFICATION, warning)
     parameters = ai_intent.get("parameters") or {}
+    if ai_intent["intent_type"] == "configure_wan_static" and parameters.get("dns_servers") is None:
+        parameters.pop("dns_servers", None)
     policy = find_policy(db, ai_intent.get("configuration_domain"), ai_intent.get("intent_type"))
     if not policy:
         raise ValueError(
@@ -69,10 +162,16 @@ def process_configuration_request(db: Session, request_data) -> dict:
             f"(configuration_domain={ai_intent.get('configuration_domain')}, intent_type={ai_intent.get('intent_type')})."
         )
 
+    missing = validate_intent_parameters(policy.required_intent_fields or [], parameters)
+    if missing:
+        fields = ", ".join(name.replace("_", " ") for name in missing)
+        return _reply(RequestType.CLARIFICATION, f"Please provide the following for {policy.policy_name}: {fields}.")
+
     template = get_template_by_code(db, policy.recommended_template_code)
     if not template:
         raise ValueError("Recommended configuration template is not available.")
 
+    endpoint = router_endpoint(router)
     pre_state = collect_and_store_state(
         db,
         router=router,
@@ -84,14 +183,44 @@ def process_configuration_request(db: Session, request_data) -> dict:
         related_policy_code=policy.policy_code,
         related_template_code=template.template_code,
     )
+    if not state_available(pre_state):
+        return _reply(RequestType.CLARIFICATION, "Router state is unavailable or incomplete. Check the router connection and retry.")
     extracted_state = state_to_dict(pre_state)
-    state_validation = _validate_extracted_state(policy, parameters, pre_state, extracted_state)
-    commands = render_template_commands(template, parameters)
-    validation_errors = validate_intent_parameters(policy.required_intent_fields or [], parameters)
-    validation_errors.extend(validate_rendered_commands(commands))
-    if state_validation.get("passed") is False:
+    validate_first = policy.intent_type in NAT_INTENTS | DNS_INTENTS | WAN_INTENTS | WAN_DHCP_INTENTS or policy.intent_type in DHCP_DELETIONS
+    commands = [] if validate_first else render_template_commands(template, parameters)
+    state_validation = _validate_extracted_state(policy, parameters, pre_state, extracted_state, commands)
+    if validate_first:
+        if not state_validation.get("passed"):
+            return _reply(RequestType.CLARIFICATION, state_validation["message"])
+        if policy.intent_type == WAN_REMOVE:
+            parameters = {**parameters, "isp_gateway": state_validation["details"]["isp_gateway"]}
+            commands = wan_removal_commands(parameters)
+        else:
+            commands = render_template_commands(template, parameters)
+    if policy.intent_type == "change_vlan_gateway_ip":
+        if state_validation.get("passed") is not True:
+            return _reply(RequestType.CLARIFICATION, state_validation["message"])
+        old = state_validation["details"]["previous_gateway"]
+        if old.split("/")[0] == endpoint["management_ip"]:
+            return _reply(RequestType.CLARIFICATION, "Cannot replace the active SSH management address.")
+        parameters = {**parameters, "previous_gateway": old}
+        commands.insert(1, gateway_delete_command(parameters, old))
+    removal_notice = state_validation["message"] if policy.intent_type in DHCP_DELETIONS else ""
+    if policy.intent_type == "remove_dhcp_subnet" and state_validation.get("passed") is True:
+        try:
+            delete_command, removal_notice = dhcp_removal_plan(
+                extracted_state["raw_command_outputs"].get("show configuration commands"), parameters
+            )
+            commands = ["configure", delete_command, "commit", "save", "exit"]
+        except ValueError as error:
+            state_validation = {"passed": False, "message": str(error)}
+    validation_errors = validate_rendered_commands(commands)
+    if state_validation.get("passed") is not True:
         validation_errors.append(state_validation.get("message") or "Router state validation failed.")
     risk = calculate_risk(policy, validation_errors)
+    if removal_notice and risk["risk_base_level"] in ("low", "medium"):
+        risk.update(risk_base_level="high", risk_summary="High risk. " + removal_notice)
+    validation_summary = summarize_validation(validation_errors)
     command_effect = _describe_command_effect(policy.configuration_domain, policy.intent_type, parameters)
     explanations_context = _build_explanations_context(
         policy=policy,
@@ -99,7 +228,7 @@ def process_configuration_request(db: Session, request_data) -> dict:
         parameters=parameters,
         commands=commands,
         command_effect=command_effect,
-        validation_result=summarize_validation(validation_errors),
+        validation_result=validation_summary,
         validation_errors=validation_errors,
         state_validation=state_validation,
         pre_state=pre_state,
@@ -111,20 +240,32 @@ def process_configuration_request(db: Session, request_data) -> dict:
         request_data.ai_model,
     )
     configuration_explanation = explanation_sections.get("configuration_explanation") or explanations_context["configuration_description"]
+    if removal_notice:
+        configuration_explanation = removal_notice
     validation_explanation = explanation_sections.get("validation_explanation") or explanations_context["validation_description"]
     risk_explanation = explanation_sections.get("risk_explanation") or explanations_context["risk_description"]
     precheck_commands = user_visible_command_texts_for_codes(db, policy.precheck_command_codes or [])
     precheck_command_details = user_visible_command_details_for_codes(db, policy.precheck_command_codes or [])
     precheck_explanation = _build_precheck_explanation(policy.intent_type, parameters, state_validation, pre_state)
+    if pre_state.ai_extraction_status == "not_available" and pre_state.ai_extraction_notes:
+        precheck_explanation += f"\nAI extraction: {pre_state.ai_extraction_notes}"
     explanation = (
         f"Configuration explanation\n\n{configuration_explanation}\n\n"
         f"Validation & Risk Summary\n\n"
-        f"Validation: {summarize_validation(validation_errors)}\n\n{validation_explanation}\n\n"
+        f"Validation: {validation_summary}\n\n{validation_explanation}\n\n"
         f"Risk: {risk['risk_base_level']}\n\n{risk_explanation}"
     )
     generation_id = str(uuid4())
     requirement = find_verification_requirement(db, template.template_code, policy.intent_type)
-    PENDING_GENERATIONS[generation_id] = {
+    preview = {
+        "validation_result": validation_summary,
+        "validation_explanation": validation_explanation,
+        "risk_explanation": risk_explanation,
+        "precheck_explanation": precheck_explanation,
+    }
+    snapshot = {
+        **preview,
+        "endpoint": endpoint,
         "router_id": str(router.router_id),
         "generated_commands": commands,
         "template_code": template.template_code,
@@ -134,28 +275,14 @@ def process_configuration_request(db: Session, request_data) -> dict:
         "verification_command_codes": requirement.verification_command_codes if requirement else [],
         "ai_provider": request_data.ai_provider,
         "ai_model": request_data.ai_model,
-        "pre_state_id": pre_state.state_id,
+        "pre_state_id": str(pre_state.state_id),
         "validation_passed": not validation_errors,
-        "validation_block_reason": state_validation.get("message") or summarize_validation(validation_errors),
+        "validation_block_reason": state_validation.get("message") or validation_summary,
     }
-    validation_summary = summarize_validation(validation_errors)
-    create_audit_log(
-        db,
-        event_type="configuration_generated",
-        event_category="configuration",
-        event_status="success" if not validation_errors else "warning",
-        event_summary=f"Configuration generated for {policy.policy_name}. Validation: {validation_summary}.",
-        router_id=router.router_id,
-        event_details={
-            "configuration_domain": policy.configuration_domain,
-            "intent_type": policy.intent_type,
-            "policy_code": policy.policy_code,
-            "template_code": template.template_code,
-            "validation_result": validation_summary,
-            "risk_base_level": risk["risk_base_level"],
-        },
-    )
     return {
+        **preview,
+        "request_type": RequestType.CONFIGURATION_REQUEST.value,
+        "_snapshot": snapshot,
         "generation_id": generation_id,
         "router_id": str(router.router_id),
         "interpreted_intent": ai_intent.get("summary") or extraction_text,
@@ -163,20 +290,16 @@ def process_configuration_request(db: Session, request_data) -> dict:
         "intent_type": policy.intent_type,
         "selected_policy": policy.policy_name,
         "selected_template_code": template.template_code,
-        "validation_result": validation_summary,
         "risk_base_level": risk["risk_base_level"],
         "risk_summary": risk["risk_summary"],
         "generated_commands": commands,
         "explanation": explanation,
         "configuration_explanation": configuration_explanation,
-        "validation_explanation": validation_explanation,
-        "risk_explanation": risk_explanation,
         "extracted_state_summary": explanations_context["extracted_state_summary"],
         "state_validation_result": state_validation,
         "precheck_commands": precheck_commands,
         "precheck_command_details": precheck_command_details,
         "precheck_command_outputs": user_visible_command_outputs(pre_state.raw_command_outputs),
-        "precheck_explanation": precheck_explanation,
         "precheck_ai_extraction_status": pre_state.ai_extraction_status,
         "requires_authorization": True,
         "mfa_required": False,
@@ -185,13 +308,16 @@ def process_configuration_request(db: Session, request_data) -> dict:
 
 def prepare_current_router_state_request(router, ai_provider: str | None = None, ai_model: str | None = None) -> dict:
     generation_id = str(uuid4())
-    PENDING_GENERATIONS[generation_id] = {
+    snapshot = {
+        "endpoint": router_endpoint(router),
         "operation_type": "current_state",
         "router_id": str(router.router_id),
         "ai_provider": ai_provider,
         "ai_model": ai_model,
     }
     return {
+        "_snapshot": snapshot,
+        "request_type": RequestType.CURRENT_STATE.value,
         "operation_type": "current_state_pending_authorization",
         "generation_id": generation_id,
         "router_id": str(router.router_id),
@@ -220,68 +346,13 @@ def prepare_current_router_state_request(router, ai_provider: str | None = None,
     }
 
 
-def prepare_app_help_response(
-    ai_provider: str | None = None,
-    ai_model: str | None = None,
-    user_question: str | None = None,
-    conversation_context: list[dict] | None = None,
-) -> dict:
-    fallback = (
-        "I can help you inspect current router state, generate VyOS configuration from a natural-language request, "
-        "validate parameters and router state before deployment, summarize risk, request authorization, deploy approved commands, "
-        "and verify the result afterward. For example, you can ask: 'Show the router state', "
-        "'Create VLAN 20 on eth1 with IP address 192.168.20.1/24 and description Student_VLAN_20', or "
-        "'Configure source NAT for 192.168.10.0/24 through eth2'. To begin safely, you can ask me to show the current router state first."
-    )
-    response = enhance_app_help_response_with_ai(
-        {
-            "fallback_response": fallback,
-            "supported_flows": [
-                "authorized current router state collection",
-                "configuration generation",
-                "pre-generation validation",
-                "risk explanation",
-                "approval before deployment",
-                "post-deployment verification",
-                "high-level audit logging",
-            ],
-            "example_prompts": [
-                "Show the router state.",
-                "Create VLAN 20 on eth1 with IP address 192.168.20.1/24 and description Student_VLAN_20.",
-                "Configure source NAT for 192.168.10.0/24 through eth2.",
-            ],
-            "user_question": user_question or "What can this application do?",
-            "conversation_context": _compact_conversation_context(conversation_context or []),
-        },
-        ai_provider,
-        ai_model,
-    )
+def _reply(kind: RequestType, answer: str) -> dict:
     return {
         "operation_type": "app_help",
-        "generation_id": str(uuid4()),
-        "router_id": None,
-        "interpreted_intent": "Explain application capabilities.",
-        "configuration_domain": "general",
-        "intent_type": "app_help",
-        "selected_policy": "Application Help",
-        "selected_template_code": None,
-        "validation_result": "Not applicable",
-        "risk_base_level": "none",
-        "risk_summary": "No router configuration change is requested.",
+        "request_type": kind.value,
+        "explanation": answer,
         "generated_commands": [],
-        "explanation": response,
-        "configuration_explanation": response,
-        "validation_explanation": "No validation is required because this is an informational assistant response.",
-        "risk_explanation": "No deployment risk is introduced because no router commands are generated.",
-        "extracted_state_summary": None,
-        "state_validation_result": {"passed": None, "message": "No router-state validation is needed for help."},
-        "precheck_commands": [],
-        "precheck_command_details": [],
-        "precheck_command_outputs": {},
-        "precheck_explanation": response,
-        "precheck_ai_extraction_status": "not_applicable",
         "requires_authorization": False,
-        "mfa_required": False,
     }
 
 
@@ -329,108 +400,10 @@ def collect_current_router_state(db: Session, *, router, ai_provider: str | None
         "precheck_command_outputs": user_visible_command_outputs(state.raw_command_outputs),
         "precheck_explanation": "Current router state collection completed." if state.router_reachable else state.router_status,
         "precheck_ai_extraction_status": state.ai_extraction_status,
+        "precheck_ai_extraction_notes": state.ai_extraction_notes if state.ai_extraction_status == "not_available" else None,
         "requires_authorization": False,
         "mfa_required": False,
     }
-
-
-def _is_current_state_request(request_text: str) -> bool:
-    text = (request_text or "").lower()
-    normalized = re.sub(r"[^a-z0-9]+", " ", text).strip()
-    tokens = set(normalized.split())
-    change_words = ("configure", "set ", "add ", "delete", "remove", "change", "create", "commit", "save")
-    if any(word in text for word in change_words):
-        return False
-    state_phrases = (
-        "show current state",
-        "current state",
-        "show router state",
-        "router state",
-        "show current router",
-        "what is configured",
-        "what do we have",
-        "show what we have",
-        "show interfaces",
-        "show routes",
-        "show status",
-        "state show",
-        "router show",
-        "device state",
-        "current configuration",
-    )
-    if any(phrase in text for phrase in state_phrases):
-        return True
-    show_words = {"show", "view", "display", "check", "inspect", "see", "get"}
-    target_words = {"state", "status", "router", "device", "interfaces", "interface", "routes", "routing", "nat", "firewall", "configuration"}
-    return bool(tokens & show_words) and bool(tokens & target_words)
-
-
-def _is_app_help_request(request_text: str) -> bool:
-    text = (request_text or "").lower()
-    normalized = re.sub(r"[^a-z0-9]+", " ", text).strip()
-    tokens = set(normalized.split())
-    help_phrases = (
-        "what can you do",
-        "what can this app do",
-        "what does this app do",
-        "how to use",
-        "how do i use",
-        "help me",
-        "show examples",
-        "give examples",
-        "what should i ask",
-        "what can i ask",
-        "capabilities",
-    )
-    if any(phrase in text for phrase in help_phrases):
-        return True
-    return bool(tokens & {"help", "examples", "capabilities"}) and not bool(tokens & {"configure", "set", "add", "delete", "remove", "change", "create"})
-
-
-def _is_general_assistant_question(request_text: str, conversation_context: list[dict]) -> bool:
-    text = (request_text or "").strip().lower()
-    normalized = re.sub(r"[^a-z0-9]+", " ", text).strip()
-    tokens = set(normalized.split())
-    if not normalized:
-        return False
-
-    # Keep real router work in the configuration pipeline even when phrased as a question.
-    action_words = {"configure", "set", "add", "delete", "remove", "change", "create", "enable", "disable", "commit", "save"}
-    router_object_words = {
-        "vlan", "interface", "route", "nat", "dns", "dhcp", "firewall", "acl", "ssh",
-        "subnet", "gateway", "rule", "policy",
-    }
-    if tokens & action_words and tokens & router_object_words:
-        return False
-
-    follow_up_phrases = {
-        "what else",
-        "anything else",
-        "what more",
-        "show more",
-        "more examples",
-        "what next",
-        "next",
-        "and what else",
-        "what about more",
-    }
-    if normalized in follow_up_phrases or normalized.startswith("what else"):
-        return _last_assistant_was_help(conversation_context)
-
-    question_starters = {"what", "how", "why", "when", "where", "which", "can", "could", "should"}
-    system_words = {"app", "application", "system", "tool", "assistant", "use", "do", "help", "example", "examples", "capability", "capabilities"}
-    return bool(tokens & question_starters) and bool(tokens & system_words)
-
-
-def _last_assistant_was_help(conversation_context: list[dict]) -> bool:
-    for item in reversed(conversation_context or []):
-        if item.get("role") != "assistant":
-            continue
-        operation_type = str(item.get("operation_type") or "").lower()
-        intent_type = str(item.get("intent_type") or "").lower()
-        text = str(item.get("text") or "").lower()
-        return operation_type == "app_help" or intent_type == "app_help" or "what the application can do" in text or "example prompts" in text
-    return False
 
 
 def _compact_conversation_context(conversation_context: list[dict]) -> list[dict]:
@@ -447,30 +420,6 @@ def _compact_conversation_context(conversation_context: list[dict]) -> list[dict
             }
         )
     return compacted
-
-
-def _build_request_context(request_text: str, refinement_messages: list[str]) -> str:
-    refinements = [message.strip() for message in refinement_messages if message and message.strip()]
-    if not refinements:
-        return request_text
-    lines = [
-        "Original request:",
-        request_text,
-        "",
-        "Refinement messages:",
-    ]
-    for index, message in enumerate(refinements, start=1):
-        lines.append(f"{index}. {message}")
-    lines.extend(
-        [
-            "",
-            "Use the original request together with all refinement messages to infer the final intended configuration.",
-            "Later refinement messages override earlier details if they conflict.",
-            "Choose one final configuration_domain and one final intent_type from the active policy catalog.",
-            "Extract parameters for that final intent only.",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def _active_policy_catalog(db: Session) -> list[dict]:
@@ -513,10 +462,10 @@ def _normalize_extracted_intent(
         valid_pairs,
     )
 
-    if (normalized.get("configuration_domain"), normalized.get("intent_type")) not in valid_pairs:
-        fallback = _infer_policy_from_request(request_text, selected_domain, valid_pairs)
-        if fallback:
-            normalized["configuration_domain"], normalized["intent_type"] = fallback
+    pair = (normalized.get("configuration_domain"), normalized.get("intent_type"))
+    if pair not in valid_pairs or (selected_domain and pair[0] != selected_domain):
+        category = f" in the selected category ({selected_domain})" if selected_domain else ""
+        raise ValueError(f"No supported configuration operation matches this request{category}.")
 
     if normalized.get("intent_type") == "create_vlan_subinterface":
         normalized["parameters"] = _normalize_vlan_parameters(normalized.get("parameters") or {}, request_text)
@@ -552,24 +501,6 @@ def _canonicalize_delete_intent(
     if canonical and configuration_domain and (configuration_domain, canonical) in valid_pairs:
         return canonical
     return intent_type
-
-
-def _infer_policy_from_request(
-    request_text: str,
-    selected_domain: str | None,
-    valid_pairs: set[tuple[str, str]],
-) -> tuple[str, str] | None:
-    text = request_text.lower()
-    if "vlan" in text and any(word in text for word in ["create", "add", "configure", "set"]):
-        pair = ("network_segmentation", "create_vlan_subinterface")
-        if pair in valid_pairs:
-            return pair
-    selected = _normalize_value(selected_domain)
-    if selected:
-        domain_pairs = [pair for pair in valid_pairs if pair[0] == selected]
-        if len(domain_pairs) == 1:
-            return domain_pairs[0]
-    return None
 
 
 def _normalize_vlan_parameters(parameters: dict, request_text: str) -> dict:
@@ -613,6 +544,8 @@ def _normalize_vlan_parameters(parameters: dict, request_text: str) -> dict:
 
 def _normalize_common_parameters(parameters: dict, request_text: str, intent_type: str | None) -> dict:
     normalized = dict(parameters)
+    if isinstance(normalized.get("protocol"), str):
+        normalized["protocol"] = normalized["protocol"].strip().lower()
     text = request_text
     lower_intent = intent_type or ""
     alias_map = {
@@ -732,20 +665,22 @@ def _describe_command_effect(configuration_domain: str, intent_type: str, parame
     return "Applies the selected router configuration policy using the rendered parameters."
 
 
-def _validate_extracted_state(policy, parameters: dict, pre_state, extracted_state: dict) -> dict:
-    if not pre_state.router_reachable:
+def _validate_extracted_state(policy, parameters: dict, pre_state, extracted_state: dict, commands=()) -> dict:
+    if not state_available(pre_state):
         return {
-            "passed": None,
-            "message": "Router state validation could not run because the router was not reachable during pre-generation collection.",
-            "details": {"router_status": pre_state.router_status},
+            "passed": False,
+            "message": "Router state is unavailable or incomplete. Check the router connection and retry.",
         }
-    result = run_pre_generation_handler(policy.conflict_check_type, extracted_state, parameters, policy.intent_type)
+    result = run_pre_generation_handler(
+        policy.conflict_check_type, extracted_state, parameters, policy.intent_type,
+        commands, getattr(pre_state, "ssh_endpoint", None),
+    )
     if pre_state.ai_extraction_status != "completed":
         result.setdefault("details", {})
         result["details"]["ai_extraction_status"] = pre_state.ai_extraction_status
         result["details"]["router_status"] = pre_state.router_status
-        if result.get("passed") is None:
-            result["message"] = "Router state was collected, but AI extraction did not return structured state for validation."
+    if result.get("passed") is None:
+        result.update(passed=False, message="The available router state could not confirm the requested operation.")
     return result
 
 
@@ -810,6 +745,10 @@ def _describe_extracted_state(pre_state, state_validation: dict) -> str:
 
 
 def _build_precheck_explanation(intent_type: str, parameters: dict, state_validation: dict, pre_state) -> str:
+    if intent_type == "change_vlan_gateway_ip" or intent_type in DHCP_DELETIONS:
+        return state_validation["message"]
+    if intent_type in INTERFACE_INTENTS | ROUTE_INTENTS | NAT_INTENTS | DNS_INTENTS and state_validation.get("message"):
+        return state_validation["message"]
     parameter_text = ", ".join(f"{key}={value}" for key, value in parameters.items()) or "no rendered parameters"
     is_delete = intent_type.startswith("delete_") or intent_type.startswith("remove_") or intent_type.startswith("disable_")
     if not pre_state.router_reachable:
@@ -822,13 +761,11 @@ def _build_precheck_explanation(intent_type: str, parameters: dict, state_valida
     return f"Pre-generation check used rendered parameters ({parameter_text}). For intent {intent_type}, {expected}. Result: {status}"
 
 
-def authorize_and_deploy(db: Session, authorization_data) -> dict:
-    pending = PENDING_GENERATIONS.get(authorization_data.generation_id)
-    if not pending:
-        raise ValueError("Generation result is not available for deployment authorization.")
-    router = db.get(RouterConnection, UUID(pending["router_id"]))
-    if not router:
-        raise ValueError("Router not found.")
+def execute_authorized_snapshot(db: Session, pending: dict, *, user_id, request_id) -> dict:
+    router = db.get(RouterConnection, UUID(pending["router_id"]), populate_existing=True)
+    if not router or router.administrative_status != "active":
+        raise RouterEndpointChanged("The router is no longer active. Generate a new request.")
+    check_router_endpoint(router, pending)
     if pending.get("operation_type") == "current_state":
         state_result = collect_current_router_state(
             db,
@@ -847,7 +784,7 @@ def authorize_and_deploy(db: Session, authorization_data) -> dict:
             "verification_command_details": state_result.get("precheck_command_details", []),
             "verification_command_outputs": state_result.get("precheck_command_outputs", {}),
         }
-    if pending.get("validation_passed") is False:
+    if pending.get("validation_passed") is not True:
         create_audit_log(
             db,
             event_type="deployment_blocked",
@@ -876,4 +813,6 @@ def authorize_and_deploy(db: Session, authorization_data) -> dict:
         verification_command_codes=pending["verification_command_codes"],
         ai_provider=pending.get("ai_provider"),
         ai_model=pending.get("ai_model"),
+        user_id=user_id,
+        request_id=request_id,
     )

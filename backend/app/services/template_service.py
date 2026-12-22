@@ -60,5 +60,5 @@ def _item_parameters(item_parameter: str | None, item, base_parameters: dict) ->
     if item_parameter:
         values[item_parameter] = item
         singular_name = item_parameter[:-1] if item_parameter.endswith("s") else item_parameter
-        values.setdefault(singular_name, item)
+        values[singular_name] = item
     return values

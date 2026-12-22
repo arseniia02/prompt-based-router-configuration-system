@@ -25,23 +25,5 @@ class RouterUpdate(RouterBase):
     secret_value: str | None = None
 
 
-class RouterOut(RouterBase):
-    router_id: str
-    connection_status: str | None = "unknown"
-    last_connection_test: str | None = None
-
-
-class RouterConnectionTestOut(BaseModel):
-    router_id: str
-    connection_status: str
-    message: str
-
-
 class RouterConnectionTestRequest(BaseModel):
     secret_value: str | None = None
-
-
-class BaselineCollectionOut(BaseModel):
-    state_id: int | None = None
-    collection_status: str
-    message: str

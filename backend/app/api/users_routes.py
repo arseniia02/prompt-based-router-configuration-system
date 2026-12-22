@@ -2,10 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..schemas.user_schema import PasswordResetRequest, UserCreate, UserStatusUpdate
+from ..schemas.user_schema import UserCreate, UserPrivilegeUpdate, UserStatusUpdate
+from ..models.user import User
 from ..services import user_service
+from .dependencies import require_admin
 
-router = APIRouter(prefix="/users", tags=["users"])
+router = APIRouter(prefix="/users", tags=["users"], dependencies=[Depends(require_admin)])
 
 
 @router.get("")
@@ -14,7 +16,7 @@ def list_users(db: Session = Depends(get_db)):
 
 
 @router.post("")
-def create_user(payload: dict, db: Session = Depends(get_db)):
+def create_user(payload: dict, db: Session = Depends(get_db), actor: User = Depends(require_admin)):
     data = UserCreate(
         username=payload.get("username"),
         email=payload.get("email"),
@@ -22,11 +24,21 @@ def create_user(payload: dict, db: Session = Depends(get_db)):
         full_name=payload.get("full_name") or payload.get("fullName"),
         role_code=payload.get("role_code") or payload.get("role"),
         account_status=payload.get("account_status") or payload.get("accountStatus") or "active",
+        privilege_level=payload.get("privilege_level", 1),
     )
     try:
-        return user_service.create_user(db, data)
+        return user_service.create_user(db, data, actor.user_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/{user_id}/privilege")
+def update_privilege(user_id: str, data: UserPrivilegeUpdate, db: Session = Depends(get_db),
+                     actor: User = Depends(require_admin)):
+    try:
+        return user_service.update_privilege(db, user_id, data.privilege_level, actor.user_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.patch("/{user_id}/status")

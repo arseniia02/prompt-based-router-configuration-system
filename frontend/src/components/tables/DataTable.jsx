@@ -1,4 +1,6 @@
-export function DataTable({ columns, rows, emptyMessage }) {
+import { Fragment } from "react";
+
+export function DataTable({ columns, rows, emptyMessage, renderDetails }) {
   if (!rows.length) {
     return <div className="empty-state">{emptyMessage}</div>;
   }
@@ -16,15 +18,23 @@ export function DataTable({ columns, rows, emptyMessage }) {
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, rowIndex) => (
-            <tr key={row.id || row.user_id || row.router_id || row.audit_log_id || rowIndex}>
-              {columns.map((column) => (
-                <td key={column.header} className="border-b border-slate-100 px-4 py-3 align-top">
-                  {column.render(row)}
-                </td>
-              ))}
-            </tr>
-          ))}
+          {rows.map((row, rowIndex) => {
+            const details = renderDetails?.(row);
+            return (
+              <Fragment key={row.audit_log_id || row.request_id || row.id || row.user_id || row.router_id || rowIndex}>
+                <tr>
+                  {columns.map((column) => (
+                    <td key={column.header} className="border-b border-slate-100 px-4 py-3 align-top">
+                      {column.render(row)}
+                    </td>
+                  ))}
+                </tr>
+                {details && <tr>
+                  <td colSpan={columns.length} className="border-b border-slate-200 bg-slate-50 p-3">{details}</td>
+                </tr>}
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
     </div>

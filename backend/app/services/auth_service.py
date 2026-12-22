@@ -20,6 +20,7 @@ def serialize_auth_user(user: User) -> dict:
         "full_name": user.full_name,
         "role": role_code(user.role) or "UNKNOWN",
         "account_status": user.account_status,
+        "privilege_level": user.privilege_level if role_code(user.role) == "NETWORK_ENGINEER" else None,
         "mfa_enabled": False,
     }
 

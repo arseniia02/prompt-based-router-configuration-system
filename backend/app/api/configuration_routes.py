@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -5,7 +7,9 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models.network_policy import NetworkPolicy
 from ..schemas.configuration_schema import DeploymentAuthorizationRequest, GenerateConfigurationRequest
-from ..services.configuration_service import authorize_and_deploy, process_configuration_request
+from ..services.configuration_service import process_configuration_request
+from ..services.request_service import authorize, persist_generation
+from .dependencies import current_session, require_engineer
 
 router = APIRouter(prefix="/configuration", tags=["configuration"])
 
@@ -16,6 +20,7 @@ def _domain_label(value: str) -> str:
         "connectivity": "Connectivity",
         "interface": "Interface",
         "nat": "Network Address Translation (NAT)",
+        "network_segmentation": "Network Segmentation (VLAN)",
         "routing": "Routing",
         "services": "Services",
         "vlan": "VLAN",
@@ -23,7 +28,7 @@ def _domain_label(value: str) -> str:
     return labels.get(value, value.replace("_", " ").title())
 
 
-@router.get("/domains")
+@router.get("/domains", dependencies=[Depends(require_engineer)])
 def list_configuration_domains(db: Session = Depends(get_db)):
     rows = (
         db.query(NetworkPolicy.configuration_domain)
@@ -36,9 +41,10 @@ def list_configuration_domains(db: Session = Depends(get_db)):
 
 
 @router.post("/generate")
-def generate_configuration(data: GenerateConfigurationRequest, db: Session = Depends(get_db)):
+def generate_configuration(data: GenerateConfigurationRequest, db: Session = Depends(get_db), actor=Depends(require_engineer)):
     try:
-        return process_configuration_request(db, data)
+        original = "\n".join([data.request_text, *data.refinement_messages])
+        return persist_generation(db, actor, original, process_configuration_request(db, data))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
@@ -49,8 +55,9 @@ def generate_configuration(data: GenerateConfigurationRequest, db: Session = Dep
 
 
 @router.post("/authorize-deployment")
-def authorize_deployment(data: DeploymentAuthorizationRequest, db: Session = Depends(get_db)):
+def authorize_deployment(data: DeploymentAuthorizationRequest, db: Session = Depends(get_db),
+                         actor=Depends(require_engineer), session=Depends(current_session)):
     try:
-        return authorize_and_deploy(db, data)
+        return authorize(db, actor, UUID(data.generation_id), data.password, session.token_digest)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

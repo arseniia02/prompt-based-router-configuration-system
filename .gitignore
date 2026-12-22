@@ -17,6 +17,7 @@ env/
 ENV/
 
 # Python tooling
+/backend/tests/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

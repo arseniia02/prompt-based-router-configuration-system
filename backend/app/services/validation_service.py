@@ -1,6 +1,6 @@
 def validate_intent_parameters(required_fields: list, parameters: dict) -> list[str]:
-    missing = [field for field in required_fields if not parameters.get(field)]
-    return [f"Missing required intent field: {field}" for field in missing]
+    """Return missing field names in policy order for the clarification prompt."""
+    return [field for field in required_fields if not parameters.get(field)]
 
 
 def validate_rendered_commands(commands: list[str]) -> list[str]:

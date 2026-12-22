@@ -17,8 +17,11 @@ Run the SQL files in this order:
 7. `007_create_core_support_tables.sql`
 8. `008_seed_roles.sql`
 9. `009_seed_validation_rules.sql`
+10. `010_create_configuration_request_workflow.sql`
 
 All final SQL files should be placed together in `D:\router-automation-system\databases` for import.
+
+For an existing database, review the [privilege and approval migration](010_create_configuration_request_workflow.sql). Do not rerun the original seed scripts just to install the approval workflow.
 
 ## Main Tables
 
